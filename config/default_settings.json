@@ -1,0 +1,43 @@
+{
+  "market": {
+    "symbols": ["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT", "ADA/USDT", "DOGE/USDT"],
+    "primary_timeframe": "5m",
+    "analysis_timeframes": ["1m", "5m", "15m", "1h", "4h", "1d"],
+    "providers": ["binance", "okx"],
+    "history_bars": 500,
+    "ticker_refresh_seconds": 15,
+    "rest_poll_seconds": 20,
+    "use_websocket": true,
+    "stale_after_seconds": 120
+  },
+  "strategies": {},
+  "simulation": {
+    "initial_balance": 10000.0,
+    "fee_rate": 0.001,
+    "slippage_bps": 5.0,
+    "risk_per_trade_pct": 1.0,
+    "stop_atr_multiple": 2.0,
+    "take_profit_atr_multiple": 3.0,
+    "min_signal_score": 55.0,
+    "min_order_value": 10.0
+  },
+  "risk": {
+    "max_total_exposure_pct": 60.0,
+    "max_position_pct": 20.0,
+    "max_asset_exposure_pct": 30.0,
+    "max_open_positions": 8,
+    "max_drawdown_pct": 15.0,
+    "max_consecutive_losses": 5,
+    "max_volatility_pct": 8.0,
+    "abnormal_move_pct": 5.0,
+    "degradation_min_trades": 10,
+    "degradation_min_win_rate": 25.0,
+    "pause_on_limit": true
+  },
+  "interface": {
+    "compact_tables": false,
+    "price_flash": true,
+    "default_chart_timeframe": "5m"
+  },
+  "autostart": true
+}

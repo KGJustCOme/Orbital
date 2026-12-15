@@ -1,0 +1,34 @@
+﻿# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Tests y temporales
+.pytest_cache/
+.coverage
+*.tsbuildinfo
+
+# Frontend
+node_modules/
+dist/
+
+# Datos privados
+data/
+logs/
+*.db
+*.sqlite
+*.sqlite3
+
+# Secretos y entorno
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets/
+credentials/
+
+# Sistema
+.DS_Store
+Thumbs.db
