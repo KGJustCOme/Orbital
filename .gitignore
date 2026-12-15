@@ -32,3 +32,15 @@ credentials/
 # Sistema
 .DS_Store
 Thumbs.db
+
+# Desktop build (scripts/build_desktop.ps1)
+desktop/.venv-build/
+desktop/build/
+desktop/dist/
+desktop/release/
+
+# Database backups and SQLite companion files (personal data)
+backups/
+*.db-wal
+*.db-shm
+*.db-journal

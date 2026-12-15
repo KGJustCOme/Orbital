@@ -1,6 +1,7 @@
 """ORBITAL configuration.
 
-Static paths are resolved relative to the project root (F:\\ORBITAL by default).
+Static paths are resolved relative to the project root by default and can be
+overridden with ORBITAL_* environment variables (see below).
 Runtime-editable settings are validated by :class:`Settings` and persisted in the
 SQLite ``settings`` table; ``config/default_settings.json`` supplies the defaults.
 """
@@ -14,10 +15,13 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 PROJECT_ROOT = Path(os.environ.get("ORBITAL_ROOT", Path(__file__).resolve().parents[2]))
-DATA_DIR = PROJECT_ROOT / "data"
+# Every location can be overridden through the environment. The desktop launcher
+# (desktop/orbital_desktop.py) uses this to keep read-only resources inside the bundle
+# and user data in a per-user folder, never at a fixed absolute path.
+DATA_DIR = Path(os.environ.get("ORBITAL_DATA_DIR", PROJECT_ROOT / "data"))
 LOG_DIR = Path(os.environ.get("ORBITAL_LOG_DIR", PROJECT_ROOT / "logs"))
-CONFIG_DIR = PROJECT_ROOT / "config"
-FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+CONFIG_DIR = Path(os.environ.get("ORBITAL_CONFIG_DIR", PROJECT_ROOT / "config"))
+FRONTEND_DIST = Path(os.environ.get("ORBITAL_FRONTEND_DIST", PROJECT_ROOT / "frontend" / "dist"))
 ART_DIR = Path(os.environ.get("ORBITAL_ART_DIR", PROJECT_ROOT / "art"))  # user artwork shown in the UI
 DEFAULT_DB_PATH = DATA_DIR / "orbital.db"
 DEFAULT_SETTINGS_FILE = CONFIG_DIR / "default_settings.json"

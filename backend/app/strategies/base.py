@@ -157,6 +157,9 @@ def register(cls: type[Strategy]) -> type[Strategy]:
 def load_strategies() -> dict[str, type[Strategy]]:
     """Import every module in this package so @register decorators run."""
     pkg = importlib.import_module(__package__ or "app.strategies")
+    # The built-in library is imported by name: inside the packaged desktop build
+    # (PyInstaller) pkgutil cannot list modules stored in the executable archive.
+    importlib.import_module(f"{pkg.__name__}.library")
     for mod in pkgutil.iter_modules(pkg.__path__):
         if mod.name != "base":
             importlib.import_module(f"{pkg.__name__}.{mod.name}")

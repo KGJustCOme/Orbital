@@ -1,0 +1,42 @@
+ORBITAL - Aplicacion de escritorio para Windows
+================================================
+
+Plataforma de analisis de mercado y PAPER TRADING (simulacion).
+No tiene credenciales de exchange ni envia ordenes reales. Todo saldo es virtual.
+
+COMO EJECUTARLA
+  Haz doble clic en ORBITAL.exe. No necesitas instalar Python ni Node.js.
+  Requisito: Microsoft Edge WebView2 Runtime (incluido en Windows 11 y en
+  Windows 10 actualizado). Si faltara, ORBITAL muestra el enlace de descarga.
+
+  Puedes copiar esta carpeta completa a cualquier sitio (otro disco, otro PC).
+  No muevas ORBITAL.exe fuera de la carpeta: necesita la subcarpeta _internal.
+
+DONDE SE GUARDAN TUS DATOS
+  Por defecto:  %LOCALAPPDATA%\ORBITAL\
+      data\orbital.db   base de datos (cuenta simulada, señales, historico)
+      logs\             registros (orbital.log, desktop.log)
+      art\              imagenes de fondo (puedes añadir las tuyas)
+      window.json       tamaño y posicion de la ventana
+
+  Modo portable: crea un archivo vacio llamado portable.txt junto a ORBITAL.exe.
+  Los datos se guardaran entonces en la subcarpeta ORBITAL-data\ de esta carpeta
+  y viajaran con ella (por ejemplo, en un USB).
+
+  Para ver la ubicacion actual:   ORBITAL.exe --where
+
+IMPORTAR UNA BASE DE DATOS EXISTENTE
+  ORBITAL.exe --import-db "RUTA\orbital.db"
+  Copia la base de datos solo si todavia no hay ninguna en la carpeta de datos.
+  Trabaja sobre una copia temporal: el archivo original no se abre ni se modifica.
+  Nunca sobrescribe.
+
+ATAJOS DE TECLADO
+  Ctrl+1 ... Ctrl+9   secciones (Inicio, Trading, Mercados, Estrategias, Señales,
+                      Cartera, Riesgo, Analitica, Actividad)
+  Ctrl+,              Ajustes
+  Ctrl+B              contraer / expandir el menu lateral
+
+CERRAR
+  Cierra la ventana. ORBITAL detiene el motor y guarda el estado antes de salir
+  (puede tardar unos segundos en segundo plano).

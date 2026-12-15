@@ -12,7 +12,21 @@ is shown in a dark, browser-based trading interface.
 
 ---
 
-## Quick start (Windows)
+## Desktop application (recommended)
+
+ORBITAL runs as a standalone Windows program: double-click **`ORBITAL.exe`**. It opens its
+own window (no browser) and needs no Python or Node.js on the target machine; only the
+Microsoft Edge WebView2 runtime that ships with Windows 10/11.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build_desktop.ps1   # build: desktop\dist\ORBITAL\ + portable ZIP
+```
+
+Copy `desktop\dist\ORBITAL\` (or unzip `desktop\release\ORBITAL-<version>-portable-win64.zip`)
+anywhere and run `ORBITAL.exe`. Data lives in `%LOCALAPPDATA%\ORBITAL\` (or next to the exe
+when a `portable.txt` file is present). Details: [documentation/DESKTOP.md](documentation/DESKTOP.md).
+
+## Quick start from source (Windows)
 
 Requirements: Python 3.11+ and Node.js 18+. Everything installs inside `F:\ORBITAL`.
 
@@ -52,7 +66,7 @@ The server binds to `127.0.0.1` only. Interactive API docs: http://127.0.0.1:876
 ORBITAL/
   backend/app/        config, core (engine, events), market_data, indicators, strategies,
                       paper_trading, risk, backtest, database, api, main.py
-  backend/tests/      pytest suite (69 tests)
+  backend/tests/      pytest suite (78 tests)
   frontend/src/       React + TypeScript: pages/, components/, charts/, lib/, styles/
   config/             default_settings.json
   data/               orbital.db (SQLite, created at first run)
@@ -64,6 +78,7 @@ ORBITAL/
 ## Documentation
 
 - [Architecture](documentation/ARCHITECTURE.md): components, data flow, storage and recovery
+- [Desktop application](documentation/DESKTOP.md): ORBITAL.exe, lifecycle, security, data folders, build
 - [Simulation model & limitations](documentation/SIMULATION.md): how fills, fees, slippage and risk are modelled, and what they do not capture
 - [Strategies & indicators](documentation/STRATEGIES.md): the rules of each strategy, the evidence score, and how to add your own
 - [API reference](documentation/API.md): REST endpoints and WebSocket messages

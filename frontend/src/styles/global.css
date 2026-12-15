@@ -64,6 +64,13 @@ body {
 a { color: var(--accent); text-decoration: none; }
 button, input, select, textarea { font: inherit; color: inherit; }
 ::selection { background: var(--accent-glow); }
+
+/* Desktop-application behaviour: no page bounce, no dragging artwork or links out of the
+   window, and text selection only where the user types or copies values. */
+html, body { overscroll-behavior: none; }
+body { user-select: none; cursor: default; }
+input, textarea, select, [contenteditable], .mono, td, .selectable { user-select: text; }
+img, a, svg { -webkit-user-drag: none; }
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: var(--surface-3); border-radius: 6px; border: 2px solid var(--bg-0); }
 ::-webkit-scrollbar-track { background: transparent; }

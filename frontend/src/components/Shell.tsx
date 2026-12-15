@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { NavLink, useLocation } from "react-router-dom";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
 import { useLive } from "../lib/store";
 import { useArt } from "../lib/art";
@@ -42,8 +42,32 @@ export default function Shell({ children }: { children: ReactNode }) {
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("orbital.side") === "mini");
   useEffect(() => { localStorage.setItem("orbital.side", collapsed ? "mini" : "full"); }, [collapsed]);
 
+  // Desktop behaviour: every section opens at the top, like a native app.
+  const workspace = useRef<HTMLElement>(null);
+  useEffect(() => { workspace.current?.scrollTo({ top: 0 }); }, [loc.pathname]);
+
+  // Keyboard shortcuts: Ctrl+1…9 sections, Ctrl+, settings, Ctrl+B collapse the menu.
+  const navigate = useNavigate();
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      const n = Number(e.key);
+      if (Number.isInteger(n) && n >= 1 && n <= NAV.length) { e.preventDefault(); navigate(NAV[n - 1].to); }
+      else if (e.key === ",") { e.preventDefault(); navigate(SETTINGS.to); }
+      else if (e.key.toLowerCase() === "b") { e.preventDefault(); setCollapsed((c) => !c); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [navigate]);
+
+  const shortcut = (to: string) => {
+    const i = NAV.findIndex((n) => n.to === to);
+    return i >= 0 ? `Ctrl+${i + 1}` : to === SETTINGS.to ? "Ctrl+," : "";
+  };
   const link = (n: { to: string; label: string; icon: ReactNode }) => (
-    <NavLink key={n.to} to={n.to} end={n.to === "/"} aria-label={n.label} title={collapsed ? n.label : undefined}>
+    <NavLink key={n.to} to={n.to} end={n.to === "/"} aria-label={n.label} title={`${n.label} · ${shortcut(n.to)}`}>
       <span className="side-ic">{n.icon}</span><span className="side-label">{n.label}</span>
     </NavLink>
   );
@@ -82,7 +106,7 @@ export default function Shell({ children }: { children: ReactNode }) {
           <button className="icon-btn" disabled={busy || conn !== "open"} onClick={() => act("restart")} title="Reiniciar motor" aria-label="Reiniciar motor">{Icon.restart}</button>
           <span className="sim-tag" title="Datos de mercado reales, ejecución simulada. No se envían órdenes reales."><span style={{ width: 15, height: 15, display: "inline-flex" }}>{Icon.flask}</span>Simulado</span>
         </header>
-        <main className="workspace">{children}</main>
+        <main className="workspace" ref={workspace}>{children}</main>
       </div>
     </div>
   );

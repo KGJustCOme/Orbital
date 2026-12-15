@@ -14,6 +14,7 @@ from .api.routes import router, websocket_endpoint
 from .config import ART_DIR, DEFAULT_DB_PATH, FRONTEND_DIST
 from .core.engine import VERSION, OrbitalCore
 from .database.db import Database
+from .session_guard import SessionGuard
 
 
 def _quiet_windows_socket_resets() -> None:
@@ -36,7 +37,8 @@ def _quiet_windows_socket_resets() -> None:
 ART_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"}
 
 
-def create_app(db_path: str | None = None, autostart: bool | None = None, market_factory=None) -> FastAPI:
+def create_app(db_path: str | None = None, autostart: bool | None = None, market_factory=None,
+               session_token: str | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         _quiet_windows_socket_resets()
@@ -58,6 +60,11 @@ def create_app(db_path: str | None = None, autostart: bool | None = None, market
                   description="Research & paper-trading only. Real market data, simulated execution.")
     app.include_router(router)
     app.add_api_websocket_route("/ws", websocket_endpoint)
+
+    # Desktop build: only the ORBITAL window (holder of the session cookie) may talk to the API.
+    token = session_token if session_token is not None else os.environ.get("ORBITAL_SESSION_TOKEN")
+    if token:
+        app.add_middleware(SessionGuard, token=token)
 
     # User artwork: any image dropped into ART_DIR is listed here and shown by the UI.
     @app.get("/api/art", include_in_schema=False)
@@ -83,9 +90,11 @@ def create_app(db_path: str | None = None, autostart: bool | None = None, market
     else:
         @app.get("/", include_in_schema=False)
         async def no_ui():
-            return JSONResponse({"detail": "Frontend not built. Run scripts\\build_frontend.ps1, "
+            return JSONResponse({"detail": "Frontend not built. Run scripts\\setup.ps1 (npm run build), "
                                            "or use the Vite dev server on http://127.0.0.1:5173"})
     return app
 
 
+# Module-level app for `uvicorn app.main:app` (creating it has no side effects: the
+# engine and database open only in the lifespan, when a server actually starts).
 app = create_app()
