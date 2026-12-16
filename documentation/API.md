@@ -42,6 +42,19 @@ Base URL `http://127.0.0.1:8765`. Interactive OpenAPI docs: `/docs`. Timestamps 
 | POST | `/api/backtests` | `{symbol, timeframe, strategy, bars, oos_fraction, params?}` |
 | GET | `/api/backtests`, `/api/backtests/{id}` | Backtest history / full result |
 
+## Instruments, sessions and FX (Phase 1, read-only, informational)
+These endpoints never change engine, broker or account state. See `INSTRUMENTS.md`.
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/instruments` | Full catalog, never filtered. Per instrument: `available`, `unavailable_reasons`; per listing: `provider`, `provider_symbol`, `license_status`, `implemented`, `verified`, `registered`, `available`, `unavailable_reasons[]` (all failing conditions), `quality{latency, delay_seconds, official, proxy_for, range_unreliable_timeframes}`, `in_use_by_v1_engine` (`true`/`false`/`null` = unknown) and `data_now{has_data, source, as_of, age_s, fresh, reason}` |
+| GET | `/api/sessions/status?at` | `open` (`true`/`false`, or `null` when the schedule is unknown, e.g. CME on US holidays), reason, next open/close (epoch ms; `next_close` is `null` when it falls in an unknown period), `schedule_unknown_from`, for `CRYPTO_24_7`, `FX_24_5`, `CME_GLOBEX`, `US_EQUITY_RTH`; `at` defaults to now |
+| GET | `/api/fx/rates` | Latest stored ECB reference rates (EUR base), attribution and refresh-service status (requests today, UTC day, pauses, safe mode) |
+| GET | `/api/fx/convert?amount&from&to` | Informational conversion (direct, inverse or cross via EUR) with legs, rate dates and assumptions (`1 USDT = 1 USD` is always flagged). 404 when no rate exists: nothing is fabricated |
+
+Availability rule: `implemented AND verified AND registered AND license_status == "permitted"`.
+In Phase 1 no listing meets it, so every instrument reports `available: false` with its reasons.
+
 ## WebSocket `/ws`
 On connect the server sends `{type:"hello", data:{status, account, tickers}}`, then pushes
 `{type, ts, data}` messages:

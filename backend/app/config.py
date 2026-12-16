@@ -105,6 +105,9 @@ class SimulationSettings(BaseModel):
     take_profit_atr_multiple: float = Field(3.0, gt=0, le=50)
     min_signal_score: float = Field(55.0, ge=0, le=100)
     min_order_value: float = Field(10.0, ge=0)
+    # Phase 1: the simulated account currency is fixed to USDT. Only "USDT" validates, so the balance
+    # can never be converted or reinterpreted through settings.
+    account_currency: Literal["USDT"] = "USDT"
 
 
 class RiskSettings(BaseModel):
@@ -127,12 +130,23 @@ class InterfaceSettings(BaseModel):
     default_chart_timeframe: str = "5m"
 
 
+class FxSettings(BaseModel):
+    """ECB reference-rate refresh (informational conversions only).
+
+    Hard limits (not configurable): 3 attempts per cycle, 12 requests per UTC day,
+    6 h pause after a failed cycle; see app/fx/service.py.
+    """
+    auto_refresh: bool = True
+    timeout_s: float = Field(10.0, ge=1, le=10)
+
+
 class Settings(BaseModel):
     market: MarketSettings = Field(default_factory=MarketSettings)
     strategies: dict[str, StrategyConfig] = Field(default_factory=dict)
     simulation: SimulationSettings = Field(default_factory=SimulationSettings)
     risk: RiskSettings = Field(default_factory=RiskSettings)
     interface: InterfaceSettings = Field(default_factory=InterfaceSettings)
+    fx: FxSettings = Field(default_factory=FxSettings)
     autostart: bool = True
 
 

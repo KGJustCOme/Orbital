@@ -11,6 +11,9 @@ from ..backtest.engine import run_backtest
 from ..config import VALID_TIMEFRAMES, Settings
 from ..core.engine import OrbitalCore
 from ..database.db import now_ms
+from ..fx.models import RateUnavailable
+from ..instruments.registry import InstrumentRegistry
+from ..instruments.sessions import CALENDARS
 from ..indicators.analysis import build_frame, clean
 from ..paper_trading.metrics import drawdown_series, json_safe, trade_stats
 from ..strategies.base import STRATEGY_REGISTRY
@@ -317,6 +320,53 @@ async def get_backtest(request: Request, bid: int) -> dict:
         raise HTTPException(404, "backtest not found")
     r["id"] = bid
     return r
+
+
+# ------------------------------------------------------------------ v2: instruments, sessions, fx
+# Read-only, informational endpoints (Phase 1). They never change engine, broker or account state.
+_FALLBACK_REGISTRY = InstrumentRegistry()
+
+
+@router.get("/instruments")
+async def instruments(request: Request) -> dict:
+    """Full catalog (unavailable instruments included) with availability, reasons, provider,
+    licence status and whether the v1 engine has data for each listing right now."""
+    c = core(request)
+    reg = getattr(request.app.state, "instruments", None) or _FALLBACK_REGISTRY
+    return reg.describe(c.settings, c, now_ms())
+
+
+@router.get("/sessions/status")
+async def sessions_status(request: Request, at: int | None = Query(None, ge=0)) -> dict:
+    ts = now_ms() if at is None else at
+    return {"at": ts, "calendars": [cal.status(ts) for cal in CALENDARS.values()]}
+
+
+def _fx(request: Request):
+    fx = getattr(request.app.state, "fx", None)
+    if fx is None:
+        raise HTTPException(503, "FX service not running")
+    return fx
+
+
+@router.get("/fx/rates")
+async def fx_rates(request: Request) -> dict:
+    return _fx(request).rates_payload()
+
+
+_CCY = r"^[A-Za-z0-9]{3,5}$"
+
+
+@router.get("/fx/convert")
+async def fx_convert(request: Request, amount: float = Query(..., ge=0, le=1e15),
+                     from_ccy: str = Query(..., alias="from", pattern=_CCY),
+                     to_ccy: str = Query(..., alias="to", pattern=_CCY)) -> dict:
+    fx = _fx(request)
+    try:
+        conv = fx.converter().convert(amount, from_ccy, to_ccy)
+    except RateUnavailable as exc:
+        raise HTTPException(404, f"Rate unavailable: {exc}. No rate is fabricated.") from exc
+    return {**conv.to_dict(), "source": "ECB", "attribution": fx.rates_payload()["attribution"]}
 
 
 # ------------------------------------------------------------------ websocket

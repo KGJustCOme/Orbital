@@ -16,6 +16,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import os, tempfile  # noqa: E401
 os.environ.setdefault("ORBITAL_LOG_DIR", tempfile.mkdtemp(prefix="orbital-test-logs-"))  # keep logs/orbital.log clean
+os.environ["ORBITAL_FX_AUTOREFRESH"] = "0"   # tests never contact the ECB
 
 from app.database.db import Database  # noqa: E402
 from app.market_data.models import Candle, Ticker  # noqa: E402

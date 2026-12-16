@@ -14,6 +14,10 @@ from .api.routes import router, websocket_endpoint
 from .config import ART_DIR, DEFAULT_DB_PATH, FRONTEND_DIST
 from .core.engine import VERSION, OrbitalCore
 from .database.db import Database
+from .fx.ecb import EcbSource
+from .fx.service import FxService
+from .instruments.catalog import CATALOG_VERSION
+from .instruments.registry import InstrumentRegistry
 from .session_guard import SessionGuard
 
 
@@ -38,7 +42,7 @@ ART_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"}
 
 
 def create_app(db_path: str | None = None, autostart: bool | None = None, market_factory=None,
-               session_token: str | None = None) -> FastAPI:
+               session_token: str | None = None, fx_source=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         _quiet_windows_socket_resets()
@@ -47,12 +51,23 @@ def create_app(db_path: str | None = None, autostart: bool | None = None, market
         core = OrbitalCore(db, **kwargs)
         app.state.core = core
         core.log.info("engine", f"ORBITAL {VERSION} backend online (paper-trading only; no real orders)")
+        # Phase 1 (informational): instrument catalog + ECB reference rates. Neither can block start-up.
+        registry = InstrumentRegistry()
+        app.state.instruments = registry
+        try:
+            core.repo.upsert_instruments(registry.instruments(core.settings.market.symbols), CATALOG_VERSION)
+        except Exception as exc:
+            core.log.warning("instruments", f"Instrument catalog not stored: {exc}")
+        fx = FxService(core.repo, core.log, lambda: core.settings.fx, fx_source or EcbSource())
+        app.state.fx = fx
+        await fx.start()   # only schedules a background task; never waits for the network
         start = core.settings.autostart if autostart is None else autostart
         if start:
             await core.start()
         try:
             yield
         finally:
+            await fx.stop()
             await core.stop()
             db.close()
 

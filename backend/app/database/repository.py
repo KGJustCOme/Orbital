@@ -248,6 +248,145 @@ class Repository:
         return loads(r["result"]) if r else None
 
 
+    # ================================================================ v2 (Phase 1) — additive
+    # ---------------------------------------------------------------- instruments
+    def upsert_instruments(self, instruments: list[Any], catalog_version: int) -> int:
+        ts = now_ms()
+        rows = [(i.id, i.name, i.asset_class.value, i.underlying, i.quote_ccy, i.session_id, dumps(i.to_dict()),
+                 catalog_version, ts) for i in instruments]
+        if rows:
+            self.db.executemany(
+                "INSERT INTO instruments (id,name,asset_class,underlying,quote_ccy,session_id,spec,catalog_version,"
+                "updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, "
+                "asset_class=excluded.asset_class, underlying=excluded.underlying, quote_ccy=excluded.quote_ccy, "
+                "session_id=excluded.session_id, spec=excluded.spec, catalog_version=excluded.catalog_version, "
+                "updated_at=excluded.updated_at", rows)
+        return len(rows)
+
+    def list_instrument_rows(self) -> list[dict[str, Any]]:
+        rows = self.db.query("SELECT * FROM instruments ORDER BY id")
+        for r in rows:
+            r["spec"] = loads(r["spec"])
+        return rows
+
+    # ---------------------------------------------------------------- market bars / quotes / gaps
+    def upsert_market_bars(self, bars: list[Any]) -> int:
+        rows = [(b.instrument_id, b.provider, b.provider_symbol, b.timeframe, b.open_time, b.close_time, b.open,
+                 b.high, b.low, b.close, b.volume, b.volume_kind, b.currency, b.latency.value, b.delay_seconds,
+                 dumps(sorted(b.quality_flags)), b.received_at) for b in bars]
+        if rows:
+            self.db.executemany(
+                "INSERT INTO market_bars (instrument_id,provider,provider_symbol,timeframe,open_time,close_time,open,"
+                "high,low,close,volume,volume_kind,currency,latency,delay_seconds,quality_flags,received_at) VALUES "
+                "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(instrument_id,provider,timeframe,open_time) DO UPDATE "
+                "SET provider_symbol=excluded.provider_symbol, close_time=excluded.close_time, open=excluded.open, "
+                "high=excluded.high, low=excluded.low, close=excluded.close, volume=excluded.volume, "
+                "volume_kind=excluded.volume_kind, currency=excluded.currency, latency=excluded.latency, "
+                "delay_seconds=excluded.delay_seconds, quality_flags=excluded.quality_flags, "
+                "received_at=excluded.received_at", rows)
+        return len(rows)
+
+    def get_market_bars(self, instrument_id: str, provider: str, timeframe: str,
+                        limit: int = 500) -> list[dict[str, Any]]:
+        rows = self.db.query("SELECT * FROM market_bars WHERE instrument_id=? AND provider=? AND timeframe=? "
+                             "ORDER BY open_time DESC LIMIT ?", (instrument_id, provider, timeframe, limit))
+        for r in rows:
+            r["quality_flags"] = loads(r["quality_flags"])
+        return rows[::-1]
+
+    def upsert_market_quote(self, q: Any) -> None:
+        self.db.execute(
+            "INSERT INTO market_quotes (instrument_id,provider,provider_symbol,price,bid,ask,ts,received_at,currency,"
+            "latency,delay_seconds,quality_flags) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(instrument_id,provider) "
+            "DO UPDATE SET provider_symbol=excluded.provider_symbol, price=excluded.price, bid=excluded.bid, "
+            "ask=excluded.ask, ts=excluded.ts, received_at=excluded.received_at, currency=excluded.currency, "
+            "latency=excluded.latency, delay_seconds=excluded.delay_seconds, quality_flags=excluded.quality_flags",
+            (q.instrument_id, q.provider, q.provider_symbol, q.price, q.bid, q.ask, q.ts, q.received_at, q.currency,
+             q.latency.value, q.delay_seconds, dumps(sorted(q.quality_flags))))
+
+    def record_gaps(self, instrument_id: str, provider: str, timeframe: str, gaps: list[Any]) -> int:
+        ts = now_ms()
+        rows = [(instrument_id, provider, timeframe, g.gap_start, g.gap_end, g.kind, g.absent_bars,
+                 g.expected_bars, dumps({"holidays": list(g.holidays), "calendar_covered": g.calendar_covered,
+                        "unknown_bars": g.unknown_bars}), ts)
+                for g in gaps]
+        if rows:
+            self.db.executemany(
+                "INSERT INTO market_data_gaps (instrument_id,provider,timeframe,gap_start,gap_end,kind,absent_bars,"
+                "expected_bars,details,detected_at) VALUES (?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(instrument_id,provider,timeframe,gap_start) DO UPDATE SET gap_end=excluded.gap_end, "
+                "kind=excluded.kind, absent_bars=excluded.absent_bars, expected_bars=excluded.expected_bars, "
+                "details=excluded.details, detected_at=excluded.detected_at", rows)
+        return len(rows)
+
+    def list_gaps(self, instrument_id: str, provider: str, timeframe: str) -> list[dict[str, Any]]:
+        rows = self.db.query("SELECT * FROM market_data_gaps WHERE instrument_id=? AND provider=? AND timeframe=? "
+                             "ORDER BY gap_start", (instrument_id, provider, timeframe))
+        for r in rows:
+            r["details"] = loads(r["details"])
+        return rows
+
+    # ---------------------------------------------------------------- fx reference rates
+    def upsert_fx_rates(self, rates: list[Any]) -> int:
+        rows = [(r.base, r.quote, r.rate_date, r.source, r.rate, int(r.official), r.fetched_at) for r in rates]
+        if rows:
+            self.db.executemany(
+                "INSERT INTO fx_reference_rates (base,quote,rate_date,source,rate,official,fetched_at) "
+                "VALUES (?,?,?,?,?,?,?) ON CONFLICT(base,quote,rate_date,source) DO UPDATE SET rate=excluded.rate, "
+                "official=excluded.official, fetched_at=excluded.fetched_at", rows)
+        return len(rows)
+
+    def latest_fx_rates(self, source: str) -> list[dict[str, Any]]:
+        """Latest stored rate per pair (the last valid value is always kept)."""
+        return self.db.query(
+            "SELECT r.* FROM fx_reference_rates r JOIN (SELECT base, quote, MAX(rate_date) d FROM fx_reference_rates "
+            "WHERE source=? GROUP BY base, quote) m ON r.base=m.base AND r.quote=m.quote AND r.rate_date=m.d "
+            "WHERE r.source=? ORDER BY r.quote", (source, source))
+
+    # ---------------------------------------------------------------- fx fetch log (persistent limits)
+    @staticmethod
+    def _fx_log_stats(conn: Any, day_start: int, day_end: int) -> dict[str, Any]:
+        q = conn.execute
+        today = q("SELECT COUNT(*) FROM fx_fetch_log WHERE attempted_at >= ? AND attempted_at < ?",
+                  (day_start, day_end)).fetchone()[0]
+        max_at = q("SELECT MAX(attempted_at) FROM fx_fetch_log").fetchone()[0]
+        bad = q("SELECT COUNT(*) FROM fx_fetch_log WHERE outcome NOT IN ('pending','ok','error','timeout')"
+                ).fetchone()[0]
+        last = q("SELECT cycle_id FROM fx_fetch_log ORDER BY attempted_at DESC, attempt DESC LIMIT 1").fetchone()
+        stats: dict[str, Any] = {"today": int(today), "max_attempted_at": max_at, "unknown_outcomes": int(bad),
+                                 "last_cycle_id": None, "last_cycle_ok": None, "last_cycle_at": None,
+                                 "last_cycle_attempts": 0}
+        if last:
+            rows = q("SELECT outcome, attempted_at FROM fx_fetch_log WHERE cycle_id=?", (last[0],)).fetchall()
+            stats.update(last_cycle_id=last[0], last_cycle_ok=any(r[0] == "ok" for r in rows),
+                         last_cycle_at=max(r[1] for r in rows), last_cycle_attempts=len(rows))
+        return stats
+
+    def fx_log_stats(self, day_start: int, day_end: int) -> dict[str, Any]:
+        with self.db._lock:
+            return self._fx_log_stats(self.db._conn, day_start, day_end)
+
+    def fx_reserve_attempt(self, cycle_id: str, attempt: int, now: int, day_start: int, day_end: int,
+                           decide: Any) -> tuple[bool, str | None]:
+        """Atomically (BEGIN IMMEDIATE): read the limits, let ``decide(stats)`` judge, and record the
+        attempt as 'pending' BEFORE any request is sent. ``decide`` may raise to abort (rolled back)."""
+        with self.db.transaction() as conn:
+            ok, reason = decide(self._fx_log_stats(conn, day_start, day_end))
+            if ok:
+                conn.execute("INSERT INTO fx_fetch_log (cycle_id, attempt, attempted_at, outcome) "
+                             "VALUES (?,?,?,'pending')", (cycle_id, attempt, now))
+            return ok, reason
+
+    def fx_finish_attempt(self, cycle_id: str, attempt: int, outcome: str, http_status: int | None,
+                          error: str | None) -> None:
+        cur = self.db.execute("UPDATE fx_fetch_log SET outcome=?, http_status=?, error=? WHERE cycle_id=? AND "
+                              "attempt=? AND outcome='pending'", (outcome, http_status, error, cycle_id, attempt))
+        if cur.rowcount != 1:
+            raise RuntimeError("fx fetch-log row not found")
+
+    def fx_fetch_log(self, limit: int = 50) -> list[dict[str, Any]]:
+        return self.db.query("SELECT * FROM fx_fetch_log ORDER BY attempted_at DESC, attempt DESC LIMIT ?", (limit,))
+
 def _bt_summary(seg: dict[str, Any]) -> dict[str, Any]:
     return {k: seg.get(k) for k in ("return_pct", "buy_and_hold_pct", "max_drawdown_pct", "start", "end")} | {
         "trades": seg["stats"]["trades"], "win_rate": seg["stats"]["win_rate"],
