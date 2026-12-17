@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
+import secrets
 from contextlib import asynccontextmanager
 from urllib.parse import quote
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -18,7 +20,7 @@ from .fx.ecb import EcbSource
 from .fx.service import FxService
 from .instruments.catalog import CATALOG_VERSION
 from .instruments.registry import InstrumentRegistry
-from .session_guard import SessionGuard
+from .session_guard import LocalOriginGuard, SessionGuard
 
 
 def _quiet_windows_socket_resets() -> None:
@@ -73,6 +75,24 @@ def create_app(db_path: str | None = None, autostart: bool | None = None, market
 
     app = FastAPI(title="ORBITAL Automated Trading System", version=VERSION, lifespan=lifespan,
                   description="Research & paper-trading only. Real market data, simulated execution.")
+    app.state.frontend_built = FRONTEND_DIST.exists()
+
+    @app.exception_handler(Exception)
+    async def unhandled(request: Request, exc: Exception):
+        """Uniform 500: the traceback goes to the log file only; the client gets an opaque id."""
+        error_id = secrets.token_hex(4)
+        logging.getLogger("orbital").error("Unhandled error %s on %s %s", error_id, request.method,
+                                           request.url.path, exc_info=exc)
+        core = getattr(request.app.state, "core", None)
+        if core is not None:
+            try:
+                core.log.error("api", f"Internal error {error_id} on {request.method} {request.url.path}: "
+                               f"{type(exc).__name__}")
+            except Exception:
+                pass
+        return JSONResponse({"detail": f"Internal error (reference {error_id}). See logs/orbital.log.",
+                             "error_id": error_id}, status_code=500)
+
     app.include_router(router)
     app.add_api_websocket_route("/ws", websocket_endpoint)
 
@@ -80,6 +100,10 @@ def create_app(db_path: str | None = None, autostart: bool | None = None, market
     token = session_token if session_token is not None else os.environ.get("ORBITAL_SESSION_TOKEN")
     if token:
         app.add_middleware(SessionGuard, token=token)
+    else:
+        # Source / dev server: refuse cross-site browser requests and non-loopback Host headers.
+        extra = {h.strip() for h in os.environ.get("ORBITAL_ALLOWED_HOSTS", "").split(",") if h.strip()}
+        app.add_middleware(LocalOriginGuard, extra_hosts=extra)
 
     # User artwork: any image dropped into ART_DIR is listed here and shown by the UI.
     @app.get("/api/art", include_in_schema=False)

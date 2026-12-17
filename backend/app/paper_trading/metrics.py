@@ -26,6 +26,30 @@ def drawdown_series(equity: Sequence[float]) -> list[float]:
     return out
 
 
+def merge_partials(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One entry per simulated POSITION: the parts of a partial sell (rows sharing ``root_id``) are
+    summed into a single result, closed at the latest part's exit. Used by the risk rules, so that
+    selling a losing position in four pieces counts as one loss, not four. Rows without ``root_id``
+    are their own root. Returned newest exit first."""
+    groups: dict[Any, dict[str, Any]] = {}
+    for i, r in enumerate(rows):
+        if r.get("realized_pnl") is None:
+            continue
+        key = r.get("root_id") or r.get("id") or f"row-{i}"   # rows without ids stand alone
+        g = groups.get(key)
+        if g is None:
+            groups[key] = {"id": key, "root_id": key, "strategy": r.get("strategy"), "realized_pnl": r["realized_pnl"],
+                           "entry_fee": r.get("entry_fee") or 0.0, "exit_fee": r.get("exit_fee") or 0.0,
+                           "exit_time": r.get("exit_time"), "return_pct": None, "r_multiple": None, "parts": 1}
+        else:
+            g["realized_pnl"] += r["realized_pnl"]
+            g["entry_fee"] += r.get("entry_fee") or 0.0
+            g["exit_fee"] += r.get("exit_fee") or 0.0
+            g["exit_time"] = max(g["exit_time"] or 0, r.get("exit_time") or 0)
+            g["parts"] += 1
+    return sorted(groups.values(), key=lambda g: (g["exit_time"] or 0, str(g["id"])), reverse=True)
+
+
 def trade_stats(trades: Iterable[dict[str, Any]]) -> dict[str, Any]:
     """Statistics over closed positions (dicts with realized_pnl, return_pct, r_multiple, fees)."""
     ts = [t for t in trades if t.get("realized_pnl") is not None]

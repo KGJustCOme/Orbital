@@ -85,6 +85,12 @@ Windows version resource and runs `desktop\orbital.spec`. Output:
 * `desktop\dist\ORBITAL\` — the application folder (`ORBITAL.exe`, `_internal\`, `LEEME.txt`)
 * `desktop\release\ORBITAL-<version>-portable-win64.zip`
 
+`-DistDir <folder> -NoZip` builds elsewhere without touching `desktop\dist` or the ZIP (verification
+builds). The build **fails** if a database, `.env`, log or `portable.txt` ends up in the bundle.
+
+A virtual environment only runs on the PC that created it. If `desktop\.venv-build` belongs to another
+computer, the script uses (or creates) `desktop\.venv-build-<COMPUTERNAME>` and never deletes the other.
+
 Icon: `desktop\assets\orbital-icon.svg` → `python desktop\make_icon.py` (rasterised with
 headless Edge, no extra packages) → `desktop\assets\orbital.ico`.
 

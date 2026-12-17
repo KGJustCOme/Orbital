@@ -1,17 +1,32 @@
 # ORBITAL - build the Windows desktop application (ORBITAL.exe + portable ZIP).
 # Needs Python and Node.js on the BUILD machine only; the result runs without them.
 #   powershell -ExecutionPolicy Bypass -File scripts\build_desktop.ps1 [-Version 1.0.0] [-SkipFrontend]
-param([string]$Version = "1.0.0", [switch]$SkipFrontend)
+#       [-DistDir <folder>] [-NoZip]     (verification builds: leave desktop\dist and the ZIP untouched)
+param([string]$Version = "1.0.0", [switch]$SkipFrontend, [string]$DistDir = "", [switch]$NoZip)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $desk = Join-Path $root "desktop"
-$py = Join-Path $desk ".venv-build\Scripts\python.exe"
+. (Join-Path $PSScriptRoot "_python.ps1")
+if (-not $DistDir) { $DistDir = Join-Path $desk "dist" }
 
-if (-not (Test-Path $py)) {
-    Write-Host "Creating build environment desktop\.venv-build ..." -ForegroundColor Cyan
-    python -m venv (Join-Path $desk ".venv-build")
-    & $py -m pip install -r (Join-Path $root "backend\requirements.txt") pywebview pyinstaller
+# A venv only runs on the PC that created it. Reuse desktop\.venv-build when it works here, otherwise use
+# (or create) desktop\.venv-build-<COMPUTERNAME>. An environment from another PC is never deleted.
+$needs = "fastapi, uvicorn, webview, PyInstaller"
+$venv = Join-Path $desk ".venv-build"
+if (-not (Test-OrbitalPython (Join-Path $venv "Scripts\python.exe") $needs)) {
+    $venv = Join-Path $desk ".venv-build-$($env:COMPUTERNAME)"
 }
+$py = Join-Path $venv "Scripts\python.exe"
+if (-not (Test-OrbitalPython $py $needs)) {
+    if (-not (Test-Path $py)) {
+        Write-Host "Creating build environment $venv ..." -ForegroundColor Cyan
+        python -m venv $venv
+        if ($LASTEXITCODE -ne 0) { throw "python -m venv failed" }
+    }
+    & $py -m pip install -r (Join-Path $root "backend\requirements.txt") pywebview pyinstaller
+    if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
+}
+Write-Host "Build Python: $py" -ForegroundColor DarkGray
 
 if (-not $SkipFrontend) {
     Write-Host "Building the interface (Vite)..." -ForegroundColor Cyan
@@ -47,11 +62,20 @@ VSVersionInfo(
 Write-Host "Packaging ORBITAL.exe (PyInstaller)..." -ForegroundColor Cyan
 $env:ORBITAL_VERSION = $Version
 & $py -m PyInstaller --noconfirm --clean --log-level WARN `
-    --distpath (Join-Path $desk "dist") --workpath (Join-Path $build "work") (Join-Path $desk "orbital.spec")
+    --distpath $DistDir --workpath (Join-Path $build "work") (Join-Path $desk "orbital.spec")
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
 
-$app = Join-Path $desk "dist\ORBITAL"
+$app = Join-Path $DistDir "ORBITAL"
 Copy-Item (Join-Path $desk "LEEME.txt") $app -Force
+
+# Never ship personal data: fail the build if any database, env file, key or log ended up in the bundle.
+$leaks = Get-ChildItem $app -Recurse -File | Where-Object {
+    $_.Name -match '\.(db|db-wal|db-shm|sqlite3?|env|log)$' -or $_.Name -eq '.env' -or $_.Name -eq 'portable.txt' }
+if ($leaks) { throw ("Private files found in the bundle: " + (($leaks | ForEach-Object { $_.FullName }) -join ", ")) }
+if ($NoZip) {
+    Write-Host ("Done (no ZIP). App folder: {0}" -f $app) -ForegroundColor Green
+    exit 0
+}
 
 $release = Join-Path $desk "release"
 New-Item -ItemType Directory -Force $release | Out-Null

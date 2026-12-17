@@ -22,7 +22,7 @@ from ..indicators.analysis import MIN_BARS, build_frame, snapshot
 from ..market_data.models import Candle, Ticker
 from ..market_data.service import MarketDataService
 from ..paper_trading.broker import OrderRejected, PaperBroker
-from ..paper_trading.metrics import json_safe, trade_stats
+from ..paper_trading.metrics import json_safe, merge_partials, trade_stats
 from ..risk.engine import RiskEngine, RiskEvent
 from ..strategies.base import STRATEGY_REGISTRY, Signal, Strategy, load_strategies
 from .events import ActivityLog, EventBus
@@ -46,6 +46,11 @@ class OrbitalCore:
         self.market: MarketDataService | None = None
         self.broker = self._load_broker()
         self.risk = RiskEngine(self.settings.risk)
+        self.risk.load_state(self.repo.load_risk_state())   # pauses survive restarts (schema v4)
+        self._risk_dirty = False
+        self._closed_cache: tuple[tuple, list[dict[str, Any]]] | None = None   # (fingerprint, merged rows)
+        if self.risk.trading_paused:
+            self.log.warning("risk", f"Simulated trading remains paused after restart: {self.risk.pause_reason}")
         self.strategies: dict[str, Strategy] = {}
         self._build_strategies()
         self.analysis: dict[str, dict[str, Any]] = {}            # symbol -> indicator snapshot
@@ -55,6 +60,7 @@ class OrbitalCore:
         self._lock = asyncio.Lock()
         self._pending_tickers: dict[str, dict] = {}
         self._start_task: asyncio.Task | None = None
+        self._order_lock = asyncio.Lock()   # serialises manual paper orders (idempotency check + fill)
         self._last_closed_stats: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------- setup
@@ -178,7 +184,7 @@ class OrbitalCore:
 
     # ------------------------------------------------------------- market events
     async def _on_ticker(self, t: Ticker) -> None:
-        self.broker.mark(t.symbol, t.price)
+        self.broker.mark(t.symbol, t.price, t.received_at)
         if any(p.symbol == t.symbol for p in self.broker.positions.values()):
             for pos in self.broker.check_exits(t.symbol, t.price, t.price, t.price, t.ts):
                 self._after_close(pos)
@@ -233,7 +239,8 @@ class OrbitalCore:
 
     def _refresh_marks(self, symbol: str) -> None:
         if self.market and symbol in self.market.tickers:
-            self.broker.mark(symbol, self.market.tickers[symbol].price)
+            t = self.market.tickers[symbol]
+            self.broker.mark(symbol, t.price, t.received_at)
 
     # ------------------------------------------------------------- signals
     def _process_signal(self, sig: Signal, snap: dict[str, Any]) -> None:
@@ -310,30 +317,79 @@ class OrbitalCore:
 
     # ------------------------------------------------------------- risk
     def _evaluate_portfolio_risk(self) -> None:
-        closed = self.repo.closed_positions(self.broker.started_at, limit=500)
-        for ev in self.risk.evaluate_portfolio(self.broker, closed, now_ms()):
-            self._record_risk_event(ev)
+        closed = self._closed_positions_for_risk()
+        before = self.risk.to_state()
+        events = self.risk.evaluate_portfolio(self.broker, closed, now_ms(), merged=True)
+        changed = self.risk.to_state() != before or self._risk_dirty
+        if not changed and not events:
+            return
+        try:
+            with self.repo.atomic():
+                if changed:
+                    self.repo.save_risk_state(self.risk.to_state(), now_ms())
+                for ev in events:
+                    self.repo.insert_risk_event(ev)
+            self._risk_dirty = False
+        except Exception as exc:
+            # Fail closed: an automatic pause stays active in memory even if it could not be saved;
+            # saving is retried on the next evaluation.
+            self._risk_dirty = True
+            self.log.error("risk", f"Could not persist risk state: {type(exc).__name__}: {exc}")
+            return
+        for ev in events:
+            self._announce_risk_event(ev)
+
+    def _closed_positions_for_risk(self) -> list[dict[str, Any]]:
+        """EVERY closed position of the account (the rules must not depend on a page size), partial
+        sells merged per position. Cached until the set of closed positions changes, so a large
+        history is read once instead of on every candle and snapshot."""
+        key = self.repo.closed_fingerprint(self.broker.started_at)
+        if self._closed_cache is None or self._closed_cache[0] != key:
+            self._closed_cache = (key, merge_partials(self.repo.closed_stats_rows(self.broker.started_at)))
+        return self._closed_cache[1]
 
     def _record_risk_event(self, ev: RiskEvent) -> None:
         self.repo.insert_risk_event(ev)
+        self._announce_risk_event(ev)
+
+    def _announce_risk_event(self, ev: RiskEvent) -> None:
         lvl = {"critical": "error", "warning": "warning"}.get(ev.level, "info")
         self.log.log(lvl, "risk", ev.message, {"risk_event_id": ev.id, "kind": ev.kind})
         self.bus.publish("risk_event", ev.to_dict())
 
-    def pause_trading(self, reason: str) -> None:
-        ev = self.risk.pause(now_ms(), reason)
-        if ev:
-            self._record_risk_event(ev)
+    def _commit_risk_change(self, mutate) -> list[RiskEvent]:
+        """Apply a user risk action: state row + audit events commit in ONE transaction. If the
+        database write fails, the in-memory state is restored and the error propagates, so the
+        caller never confirms a change that was not saved."""
+        before = self.risk.to_state()
+        events = mutate()
+        if not events:
+            return []                      # idempotent: nothing changed, nothing written
+        try:
+            with self.repo.atomic():
+                self.repo.save_risk_state(self.risk.to_state(), now_ms())
+                for ev in events:
+                    self.repo.insert_risk_event(ev)
+        except Exception:
+            self.risk.load_state(before)
+            raise
+        for ev in events:
+            self._announce_risk_event(ev)
+        self.bus.publish("status", self.status())
+        return events
 
-    def resume_trading(self) -> None:
-        ev = self.risk.resume(now_ms())
-        if ev:
-            self._record_risk_event(ev)
+    def pause_trading(self, reason: str) -> bool:
+        ev = lambda: [e] if (e := self.risk.pause(now_ms(), reason)) else []   # noqa: E731
+        return bool(self._commit_risk_change(ev))
 
-    def enable_strategy_trading(self, strategy: str) -> None:
-        ev = self.risk.enable_strategy(now_ms(), strategy)
-        if ev:
-            self._record_risk_event(ev)
+    def resume_trading(self, scope: str = "manual") -> bool:
+        return bool(self._commit_risk_change(lambda: self.risk.resume(now_ms(), scope=scope)))
+
+    def enable_strategy_trading(self, strategy: str) -> bool:
+        # counted exactly as evaluate_portfolio counts them: one per position, partial sells merged
+        n = len(merge_partials(self.repo.closed_stats_rows(self.broker.started_at, strategy)))
+        ev = lambda: [e] if (e := self.risk.enable_strategy(now_ms(), strategy, n)) else []   # noqa: E731
+        return bool(self._commit_risk_change(ev))
 
     # ------------------------------------------------------------- loops
     async def _snapshot_loop(self) -> None:
@@ -381,19 +437,141 @@ class OrbitalCore:
 
     async def reset_account(self, initial_balance: float | None = None) -> dict:
         ts = now_ms()
-        for pos in list(self.broker.positions.values()):
-            price = pos.last_price or pos.entry_price
-            self.broker.close_position(pos.id, price, ts, "account reset")
-        if initial_balance:
-            self.settings.simulation.initial_balance = initial_balance
-            self.repo.save_settings(self.settings)
-        self.broker = PaperBroker.new(self.settings.simulation, self.repo, ts=ts)
-        self.risk = RiskEngine(self.settings.risk)
+        try:
+            with self.repo.atomic():   # all positions closed + new account, or nothing at all
+                for pos in list(self.broker.positions.values()):
+                    price = pos.last_price or pos.entry_price
+                    self.broker.close_position(pos.id, price, ts, "account reset")
+                settings = self.settings.model_copy(deep=True)
+                if initial_balance:
+                    settings.simulation.initial_balance = initial_balance
+                    self.repo.save_settings(settings)
+                broker = PaperBroker.new(settings.simulation, self.repo, ts=ts)
+                # the new account has no history: automatic pauses/acks/degradation start afresh,
+                # but an explicit manual pause is the user's decision and is kept
+                risk = RiskEngine(settings.risk)
+                risk.manual_pause = dict(self.risk.manual_pause) if self.risk.manual_pause else None
+                self.repo.save_risk_state(risk.to_state(), ts)
+        except Exception:
+            self._reload_broker()
+            raise
+        self.settings = settings
+        self.broker = broker
+        self.risk = risk
         self.log.warning("paper_trading", f"Simulated account reset to {self.broker.initial_balance:,.2f} USDT "
                          "(history retained)")
         self.repo.insert_snapshot(ts, self.broker)
         self.bus.publish("account", self.account())
         return self.account()
+
+    # ------------------------------------------------------------- manual paper orders
+    def _reload_broker(self) -> None:
+        """Re-read account and open positions from the database (the source of truth) after a
+        failed transaction, so memory never keeps a fill the database rolled back."""
+        b = PaperBroker(settings=self.settings.simulation, store=self.repo)
+        if self.repo.load_broker(b):
+            if self.market:
+                for sym, t in self.market.tickers.items():
+                    b.mark(sym, t.price, t.received_at)
+            self.broker = b
+        self.log.error("paper_trading", "Simulated account reloaded from the database after a failed write")
+
+    def _fresh_price(self, symbol: str) -> tuple[float, str, int]:
+        """Latest live price for a simulated market order. Never falls back to an old or invented
+        price: if the feed is down or the quote is older than ``stale_after_seconds``, reject."""
+        if not self.market:
+            raise OrderRejected("market data service is not running; start ORBITAL CORE")
+        t = self.market.tickers.get(symbol)
+        age = self.market.data_age_s(symbol)
+        limit = self.settings.market.stale_after_seconds
+        if t is None or age is None:
+            raise OrderRejected(f"no market price available for {symbol}")
+        if age > limit:
+            raise OrderRejected(f"market price for {symbol} is stale ({age:.0f}s old, limit {limit:.0f}s)")
+        return t.price, t.source, t.ts
+
+    async def place_manual_order(self, req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Execute (or replay) a manual simulated order. Returns ``(order record, duplicate)``.
+
+        * Idempotent by ``client_order_id``: a retry or double click returns the stored outcome.
+        * BUY opens a ``manual`` position of ``notional`` USDT after the same risk pre-trade checks
+          the strategies use; SELL sells ``qty`` units or ``percent`` % of the open position
+          ``position_id`` (any strategy), the whole position when neither is given.
+        * The fill and the order record commit in ONE transaction; rejected orders are stored with
+          their reason. Prices come only from the live feed (see ``_fresh_price``).
+        """
+        async with self._order_lock:
+            existing = self.repo.get_paper_order(req["client_order_id"])
+            if existing:
+                return existing, True
+            ts = now_ms()
+            symbol, side = req["symbol"], req["side"]
+            rec: dict[str, Any] = {"client_order_id": req["client_order_id"], "created_at": ts, "symbol": symbol,
+                                   "side": side, "notional": req.get("notional"),
+                                   "position_id": req.get("position_id"), "request": req}
+            pos = None
+            try:
+                with self.repo.atomic():
+                    try:
+                        ref, source, price_ts = self._fresh_price(symbol)
+                        rec.update(ref_price=ref, price_source=source, price_ts=price_ts)
+                        if side == "BUY":
+                            atr_pct = (self.analysis.get(symbol) or {}).get("atr_pct")
+                            decision = self.risk.pre_trade(self.broker, symbol, "manual", atr_pct)
+                            if not decision.allowed:
+                                raise OrderRejected(f"risk engine: {decision.reason}")
+                            pos = self.broker.open_manual_position(
+                                symbol, ref, ts, req["notional"], decision.max_value,
+                                req.get("stop_price"), req.get("take_profit"))
+                            rec.update(position_id=pos.id, status="filled",
+                                       reason=f"opened simulated position #{pos.id}")
+                        else:
+                            target = self.broker.positions.get(req["position_id"])
+                            if target is None:
+                                raise OrderRejected(f"no open simulated position #{req['position_id']}")
+                            if target.symbol != symbol:
+                                raise OrderRejected(f"position #{target.id} is {target.symbol}, not {symbol}")
+                            if req.get("percent") is not None:
+                                qty = target.qty * float(req["percent"]) / 100.0
+                            elif req.get("qty") is not None:
+                                qty = float(req["qty"])
+                            else:
+                                qty = target.qty
+                            full = qty >= target.qty * (1 - self.broker.FULL_QTY_RTOL)
+                            pos, remaining = self.broker.reduce_position(
+                                target.id, qty, ref, ts, "manual close" if full else "manual partial sell",
+                                client_order_id=req["client_order_id"])
+                            if remaining is None:
+                                rec.update(status="filled", reason=f"closed simulated position #{pos.id}")
+                            else:
+                                rec.update(status="filled",
+                                           reason=f"sold {pos.qty:.10g} {symbol} of simulated position #{target.id} "
+                                                  f"(closed part #{pos.id}); {remaining.qty:.10g} remain open")
+                    except OrderRejected as exc:
+                        pos = None
+                        rec.update(status="rejected", reason=str(exc))
+                    rec["id"] = self.repo.insert_paper_order(rec)
+            except Exception:
+                if pos is not None:
+                    self._reload_broker()
+                raise
+            if rec["status"] == "filled" and pos is not None:
+                self.counters["trades"] += 1
+                if side == "BUY":
+                    self.log.success("paper_trading", f"SIM BUY {pos.qty:.6g} {symbol} @ {pos.entry_price:.6g} "
+                                     f"[manual order {rec['client_order_id']}]",
+                                     {"position_id": pos.id, "order_id": rec["id"]})
+                    self.bus.publish("position", pos.to_dict())
+                    self.bus.publish("account", self.account())
+                else:
+                    self._after_close(pos)
+                    parent = self.broker.positions.get(rec["position_id"])
+                    if parent is not None:          # partial sell: the remaining position changed too
+                        self.bus.publish("position", parent.to_dict())
+            else:
+                self.log.warning("paper_trading", f"Manual {side} {symbol} rejected: {rec['reason']}",
+                                 {"order_id": rec["id"]})
+            return rec, False
 
     # ------------------------------------------------------------- views
     def status(self) -> dict[str, Any]:
@@ -403,6 +581,7 @@ class OrbitalCore:
             "strategies_active": list(self.strategies.keys()), "counters": dict(self.counters),
             "market": self.market.status_dict() if self.market else {"mode": "stopped", "connected": False},
             "risk": {"trading_paused": self.risk.trading_paused, "pause_reason": self.risk.pause_reason,
+                     "manual_pause": self.risk.manual_pause, "automatic_pause": self.risk.auto_pause,
                      "blocked_symbols": len(self.risk.blocked_symbols),
                      "disabled_strategies": list(self.risk.disabled_strategies)},
             "ws_clients": self.bus.subscriber_count, "simulation_only": True,
@@ -415,7 +594,7 @@ class OrbitalCore:
         return [p.to_dict() for p in self.broker.positions.values()]
 
     def strategy_performance(self) -> list[dict[str, Any]]:
-        closed = self.repo.closed_positions(self.broker.started_at, limit=10_000)
+        closed = self.repo.closed_stats_rows(self.broker.started_at)
         out = []
         for sid, cls in STRATEGY_REGISTRY.items():
             mine = [t for t in closed if t["strategy"] == sid]

@@ -65,7 +65,7 @@ def simulate(candles: Sequence[Candle], strategy: Strategy, sim: SimulationSetti
             elif action == "sell" and pos is not None:
                 broker.close_position(pos.id, bar.open, bar.open_time, "exit signal", sig_idx)
         broker.check_exits(symbol, bar.open, bar.high, bar.low, bar.close_time)
-        broker.mark(symbol, bar.close)
+        broker.mark(symbol, bar.close, bar.close_time)
         equity_curve.append({"t": bar.close_time, "equity": broker.equity()})
         if j >= strategy.min_bars - 1 and j < len(candles) - 1:
             sig = strategy.run(prefix_frame(full, j), symbol, bar.timeframe)

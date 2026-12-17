@@ -20,6 +20,43 @@ produced, so that results can be interpreted correctly.
 Live mode checks stops and targets on every streamed price update. Backtests check them
 against each bar's high and low.
 
+## Manual simulated orders
+
+Besides the strategies, the Portfolio page can place manual **simulated** orders
+(`POST /api/paper/orders`). They use the same model: reference = latest live price, fill = reference ±
+slippage, fee on the notional, one open position per (symbol, `manual`). A manual position without a
+stop counts its whole value as `risk_amount`, so its "R multiple" equals its return on value. Manual
+positions are subject to the same pre-trade risk checks and count in every statistic.
+
+**Partial sells.** A SELL may sell a percentage or a quantity of any open position. The sold part is
+split off as a new *closed* position row (same entry price; its pro-rata share of the entry fee and
+`risk_amount`; its own exit fee and realized P&L) linked to the open one in `position_splits`; the open
+row keeps the remaining quantity, entry fee and risk. Each fee is charged once; existing rows are never
+rewritten, so the history stays auditable. Selling a position in several parts at one price gives
+exactly the same totals as one full sale (tested). Quantities use the asset's own float precision —
+no fixed number of decimals is assumed. In the statistics each sold part counts as one closed trade
+(win rate, profit factor…); the **risk rules** (loss streak, strategy degradation) instead merge the
+parts per position, so selling one losing position in five pieces is one loss, not five.
+
+## Accounting identities and metric definitions
+
+* `equity = cash + Σ qty × last_price` (open positions).
+* `realized_pnl` of a position = exit value − exit fee − (entry value + entry fee). Slippage is inside
+  the fill prices; `slippage_cost` on each fill is informational and is **not** deducted a second time.
+* `unrealized_pnl` = market value − (entry value + entry fee).
+* Always: `equity = initial_balance + realized_pnl + unrealized_pnl` (tested).
+* `total_return_pct = (equity / initial_balance − 1) × 100`; per-trade `return_pct` is on the cost basis.
+* **Win rate** = winning **closed** positions ÷ closed positions. Open positions are excluded; a
+  break-even trade (P&L ≤ 0 after fees) is not a win. Statistics always cover every closed position of
+  the current account, never just the page displayed.
+* Profit factor = gross profit ÷ gross loss (`inf` with no losses); reward/risk = average win ÷ average
+  loss; expectancy = total realized P&L ÷ closed trades.
+* After a restart, open positions are valued at their entry price until the first live price arrives;
+  they are flagged `price_stale` (and `stale_positions` on the account) so the UI shows the value as
+  provisional.
+* Every fill (position row + trade row + account row) is one SQLite transaction; if it fails, the
+  database and the in-memory account are both left exactly as before.
+
 ## Backtests
 
 * A signal is computed at the **close** of bar *t* using bars 0..*t* only. The fill happens at

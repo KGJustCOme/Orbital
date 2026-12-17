@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import app.database.db as dbmod
-from app.database.db import (MIGRATIONS, V1_TABLES, V2_NEW_INDEXES, V2_NEW_TABLES, BackupInvalid, Database,
+from app.database.db import (LATEST_SCHEMA, MIGRATIONS, V1_TABLES, V2_NEW_INDEXES, V2_NEW_TABLES, V3_NEW_TABLES, V4_NEW_TABLES, BackupInvalid, Database,
                              MigrationBackupError, database_fingerprints, file_sha256, table_fingerprint,
                              verify_backup)
 
@@ -94,18 +94,18 @@ def test_migration_preserves_every_v1_table_and_sqlite_sequence(tmp_path):
     before = fp_file(p)
     assert set(V1_TABLES) | {"sqlite_sequence"} == set(before)
     db = Database(p)
-    assert db.schema_version() == 2 and db.integrity_check() == "ok"
+    assert db.schema_version() == LATEST_SCHEMA and db.integrity_check() == "ok"
     db.close()
     after = fp_file(p)
     for t in (*V1_TABLES, "sqlite_sequence"):
         assert after[t] == before[t], t                    # rows, content hash and SQL identical
-    assert set(after) - set(before) == set(V2_NEW_TABLES)
+    assert set(after) - set(before) == set(V2_NEW_TABLES) | set(V3_NEW_TABLES) | set(V4_NEW_TABLES)
     c = sqlite3.connect(p)
     idx = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'")}
     assert set(V2_NEW_INDEXES) <= idx
     assert c.execute("SELECT * FROM account").fetchall() == [(1, 9876.54321, 10000.0, 0.0, 1.25, 10000.0, 0, 1)]
     for name, sql in c.execute("SELECT name, sql FROM sqlite_master WHERE type='table'"):
-        if name in V2_NEW_TABLES:
+        if name in V2_NEW_TABLES + V3_NEW_TABLES + V4_NEW_TABLES:
             assert "AUTOINCREMENT" not in sql.upper()
     c.close()
 
@@ -117,7 +117,7 @@ def test_migration_is_idempotent(tmp_path):
     snap = fp_file(p)
     backups = sorted((tmp_path / "backups").iterdir())
     db = Database(p)
-    assert db.migrate() == 2 and db.last_backup is None
+    assert db.migrate() == LATEST_SCHEMA and db.last_backup is None
     db.close()
     assert fp_file(p) == snap and sorted((tmp_path / "backups").iterdir()) == backups
 
@@ -146,7 +146,7 @@ def test_backup_created_verified_and_restorable(tmp_path):
     assert fp_file(restored) == before
     # the restored v1 copy can be opened (and migrated again) by ORBITAL
     rdb = Database(restored)
-    assert rdb.schema_version() == 2
+    assert rdb.schema_version() == LATEST_SCHEMA
     rdb.close()
 
 
@@ -187,7 +187,7 @@ def test_failed_backup_verification_blocks_migration(tmp_path, monkeypatch):
 
 def test_fresh_database_needs_no_backup(tmp_path):
     db = Database(tmp_path / "new.db")
-    assert db.schema_version() == 2 and db.last_backup is None
+    assert db.schema_version() == LATEST_SCHEMA and db.last_backup is None
     assert not (tmp_path / "backups").exists()
     db.close()
 
@@ -454,7 +454,7 @@ def test_v1_code_operates_on_v2_db(tmp_path):
     assert r.returncode == 0, r.stderr[-3000:]
     line = next(x for x in r.stdout.splitlines() if x.startswith("RESULT "))
     out = json.loads(line[7:])
-    assert out["user_version"] == 2 and out["user_version_after"] == 2
+    assert out["user_version"] == LATEST_SCHEMA and out["user_version_after"] == LATEST_SCHEMA
     assert out["settings_roundtrip"] and out["candles_written"] == 3 and out["candles_read"] == 3
     assert out["signal_id"] and out["signal_dup_ignored"]
     assert out["account_rows"] == 1 and out["backtest_id"] and out["backtests_listed"]

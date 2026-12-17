@@ -28,10 +28,10 @@ when a `portable.txt` file is present). Details: [documentation/DESKTOP.md](docu
 
 ## Quick start from source (Windows)
 
-Requirements: Python 3.11+ and Node.js 18+. Everything installs inside `F:\ORBITAL`.
+Requirements: Python 3.11+ and Node.js 18+. Everything installs inside the project folder (any drive or path).
 
 ```powershell
-cd F:\ORBITAL
+cd <project folder>          # e.g. F:\ORBITAL
 powershell -ExecutionPolicy Bypass -File scripts\setup.ps1   # one time: venv + npm install + UI build
 powershell -ExecutionPolicy Bypass -File scripts\start.ps1   # start ORBITAL, opens http://127.0.0.1:8765
 ```
@@ -45,7 +45,14 @@ ORBITAL CORE shuts down safely and persists its state.
 | `scripts\start.ps1` | Run the backend (API + ORBITAL CORE) and open the interface. `-Port 9000`, `-NoBrowser` |
 | `scripts\start.bat` | Double-click launcher for `start.ps1` |
 | `scripts\dev.ps1` | Development: backend with auto-reload + Vite dev server on :5173 |
-| `scripts\test.ps1` | Run all automated tests |
+| `scripts\test.ps1` | Run all automated tests (backend, desktop, frontend type-check + vitest) |
+| `scripts\build_desktop.ps1` | Build ORBITAL.exe (`-DistDir` / `-NoZip` for a verification build) |
+
+**Moving the folder to another PC.** A Python virtual environment only works on the computer that created
+it. All scripts pick the first environment that actually runs on the current PC (`backend\.venv`,
+`backend\.venv-<COMPUTERNAME>`, other `backend\.venv*`, or `$env:ORBITAL_PYTHON`). If none works,
+`scripts\setup.ps1` creates `backend\.venv-<COMPUTERNAME>`; it never deletes another PC's environment.
+`start.ps1` reports clearly when the port is already in use.
 
 The server binds to `127.0.0.1` only. Interactive API docs: http://127.0.0.1:8765/docs
 
@@ -55,10 +62,10 @@ The server binds to `127.0.0.1` only. Interactive API docs: http://127.0.0.1:876
 2. **ORBITAL CORE**: an asynchronous engine with start, stop, pause, resume and restart controls. On every closed candle it runs indicators, then risk checks, then strategies, then signals, then simulated execution.
 3. **Indicators**: RSI, MACD, SMA, EMA, Bollinger Bands, ATR, ADX/DI, momentum (ROC), volatility, relative volume, trend classification and support/resistance estimation.
 4. **Strategies** (pluggable): MA Crossover, RSI Momentum, MACD Trend, Bollinger Bands, Multi-indicator Confirmation.
-5. **Paper-trading engine**: a 10,000 USDT virtual balance, ATR-based position sizing, stop-loss and take-profit, fees, slippage, realized and unrealized P&L, and performance statistics.
-6. **Risk engine**: monitors exposure, concentration, drawdown, loss streaks, strategy degradation, volatility, abnormal moves and stale data. It pauses simulated trading when a limit is hit and records why.
+5. **Paper-trading engine**: a 10,000 USDT virtual balance, manual simulated orders (idempotent, risk-checked, live price only; full or partial sells by quantity or percentage), ATR-based position sizing, stop-loss and take-profit, fees, slippage, realized and unrealized P&L, and performance statistics.
+6. **Risk engine**: monitors exposure, concentration, drawdown, loss streaks, strategy degradation, volatility, abnormal moves and stale data. It pauses simulated trading when a limit is hit and records why. Manual and automatic pauses are separate layers, persisted in the database and restored on restart (never auto-resumed).
 7. **Backtesting**: a walk-forward simulation on real history with no look-ahead, separate in-sample and out-of-sample periods, and a buy-and-hold benchmark.
-8. **Interface**: nine sections. Overview, Market Scanner, Strategies, Signals, Paper Trading, Risk Engine, Analytics, Activity Log and Settings.
+8. **Interface** (in Spanish, with Spanish number and date formats): nine sections. Overview, Market Scanner, Strategies, Signals, Paper Trading, Risk Engine, Analytics, Activity Log and Settings. Backend messages, logs and the API stay in English (audit trail and contract); the interface translates the known ones and shows the original as a tooltip.
 
 ## Project layout
 
@@ -66,7 +73,7 @@ The server binds to `127.0.0.1` only. Interactive API docs: http://127.0.0.1:876
 ORBITAL/
   backend/app/        config, core (engine, events), market_data, indicators, strategies,
                       paper_trading, risk, backtest, database, api, main.py
-  backend/tests/      pytest suite (78 tests)
+  backend/tests/      pytest suite
   frontend/src/       React + TypeScript: pages/, components/, charts/, lib/, styles/
   config/             default_settings.json
   data/               orbital.db (SQLite, created at first run)
@@ -82,6 +89,7 @@ ORBITAL/
 - [Simulation model & limitations](documentation/SIMULATION.md): how fills, fees, slippage and risk are modelled, and what they do not capture
 - [Strategies & indicators](documentation/STRATEGIES.md): the rules of each strategy, the evidence score, and how to add your own
 - [API reference](documentation/API.md): REST endpoints and WebSocket messages
+- [Arquitectura (ES)](docs/ARQUITECTURA.md), [informe de la sesión autónoma](docs/INFORME_AUTONOMO_ORBITAL.md) y [próximos pasos](docs/PROXIMOS_PASOS.md)
 
 ## Testing
 

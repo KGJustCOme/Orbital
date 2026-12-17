@@ -5,12 +5,13 @@ import asyncio
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, Field, ValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from ..backtest.engine import run_backtest
 from ..config import VALID_TIMEFRAMES, Settings
 from ..core.engine import OrbitalCore
-from ..database.db import now_ms
+from ..database.db import LATEST_SCHEMA, now_ms
 from ..fx.models import RateUnavailable
 from ..instruments.registry import InstrumentRegistry
 from ..instruments.sessions import CALENDARS
@@ -28,8 +29,22 @@ def core(request: Request) -> OrbitalCore:
 # ------------------------------------------------------------------ engine
 @router.get("/health")
 async def health(request: Request) -> dict:
+    """Liveness + local dependencies. Never exposes paths, settings or secrets."""
     c = core(request)
-    return {"ok": True, "state": c.state, "db": c.db.integrity_check(), "time": now_ms()}
+    integrity = await asyncio.to_thread(c.db.integrity_check)
+    schema = c.db.schema_version()
+    market = c.market.status_dict() if c.market else {"mode": "stopped", "connected": False}
+    fx = getattr(request.app.state, "fx", None)
+    return {
+        "ok": integrity == "ok" and schema == LATEST_SCHEMA,
+        "version": c.status()["version"], "state": c.state, "time": now_ms(),
+        "db": integrity, "schema_version": schema, "schema_expected": LATEST_SCHEMA,
+        "market": {"mode": market.get("mode"), "connected": bool(market.get("connected")),
+                   "provider": market.get("active_provider")},
+        "fx_service": fx is not None,
+        "frontend_built": request.app.state.frontend_built,
+        "simulation_only": True,
+    }
 
 
 @router.get("/status")
@@ -162,13 +177,77 @@ async def positions(request: Request) -> list[dict]:
 async def closed(request: Request, limit: int = Query(200, ge=1, le=5000)) -> dict:
     c = core(request)
     rows = c.repo.closed_positions(c.broker.started_at, limit)
-    return {"positions": rows, "stats": json_safe(trade_stats(rows))}
+    # stats over ALL closed positions of the account, independent of the page size
+    all_rows = c.repo.closed_stats_rows(c.broker.started_at)
+    return {"positions": rows, "total": len(all_rows), "stats": json_safe(trade_stats(all_rows))}
 
 
 @router.get("/paper/trades")
-async def trades(request: Request, limit: int = Query(300, ge=1, le=5000)) -> list[dict]:
+async def trades(request: Request, limit: int = Query(300, ge=1, le=5000), before_id: int | None = Query(None, ge=1),
+                 symbol: str | None = Query(None, max_length=20)) -> list[dict]:
+    """Simulated fills of the current account, newest first (stable order: id DESC).
+    Page with ``before_id`` = the smallest id of the previous page."""
     c = core(request)
-    return c.repo.list_trades(c.broker.started_at, limit)
+    return c.repo.list_trades(c.broker.started_at, limit, before_id, symbol.upper() if symbol else None)
+
+
+class ManualOrderBody(BaseModel):
+    """A manual SIMULATED order. Nothing is ever sent to an exchange."""
+    client_order_id: str = Field(..., min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$",
+                                 description="Unique per order; retries with the same id never execute twice")
+    symbol: str = Field(..., min_length=3, max_length=20)
+    side: Literal["BUY", "SELL"]
+    notional: float | None = Field(None, gt=0, le=1e9, allow_inf_nan=False, description="BUY: USDT value before fee")
+    position_id: int | None = Field(None, ge=1, description="SELL: open simulated position to sell from")
+    qty: float | None = Field(None, gt=0, le=1e15, allow_inf_nan=False,
+                              description="SELL: quantity to sell (asset units); omit to sell everything")
+    percent: float | None = Field(None, gt=0, le=100, allow_inf_nan=False,
+                                  description="SELL: share of the open quantity to sell, 0 < percent <= 100")
+    stop_price: float | None = Field(None, gt=0, le=1e12, allow_inf_nan=False)
+    take_profit: float | None = Field(None, gt=0, le=1e12, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _shape(self) -> "ManualOrderBody":
+        self.symbol = self.symbol.strip().upper()
+        if self.side == "BUY":
+            if self.notional is None:
+                raise ValueError("BUY requires notional (USDT)")
+            if self.position_id is not None or self.qty is not None or self.percent is not None:
+                raise ValueError("BUY does not take position_id, qty or percent")
+        else:
+            if self.position_id is None:
+                raise ValueError("SELL requires position_id")
+            if self.notional is not None or self.stop_price is not None or self.take_profit is not None:
+                raise ValueError("SELL sells from an open position: notional/stop_price/take_profit not allowed")
+            if self.qty is not None and self.percent is not None:
+                raise ValueError("SELL takes qty or percent, not both")
+        return self
+
+
+@router.post("/paper/orders", status_code=201)
+async def place_order(request: Request, body: ManualOrderBody):
+    """Filled -> 201; rejected by a business rule -> 409 (reason stored); a repeated
+    ``client_order_id`` replays the stored outcome (200 or 409) with ``duplicate: true``."""
+    c = core(request)
+    if body.symbol not in c.settings.market.symbols:
+        raise HTTPException(400, f"{body.symbol} is not a monitored symbol ({', '.join(c.settings.market.symbols)})")
+    rec, duplicate = await c.place_manual_order(body.model_dump())
+    payload = {**rec, "duplicate": duplicate, "simulated": True, "account": c.account()}
+    if rec["side"] == "SELL" and rec["status"] == "filled":
+        split = c.repo.split_for_order(rec["client_order_id"])
+        payload["partial"] = split is not None
+        payload["closed_position_id"] = split["child_id"] if split else rec["position_id"]
+        remaining = c.broker.positions.get(rec["position_id"]) if split else None
+        payload["remaining_qty"] = remaining.qty if remaining else (0.0 if not split else None)
+    if rec["status"] == "rejected":
+        return JSONResponse({"detail": rec["reason"], "order": payload}, status_code=409)
+    return JSONResponse(payload, status_code=200 if duplicate else 201)
+
+
+@router.get("/paper/orders")
+async def list_orders(request: Request, limit: int = Query(100, ge=1, le=1000),
+                      before_id: int | None = Query(None, ge=1)) -> list[dict]:
+    return core(request).repo.list_paper_orders(limit, before_id)
 
 
 class ResetBody(BaseModel):
@@ -185,7 +264,7 @@ async def reset(request: Request, body: ResetBody) -> dict:
 
 # ------------------------------------------------------------------ risk
 class PauseBody(BaseModel):
-    reason: str = "manual pause from interface"
+    reason: str = Field("manual pause from interface", min_length=1, max_length=300)
 
 
 @router.get("/risk")
@@ -209,16 +288,22 @@ async def risk(request: Request) -> dict:
     }
 
 
+class ResumeBody(BaseModel):
+    # "manual": lift the user's pause only; "automatic": acknowledge the rule-based pause only.
+    # Lifting one layer never lifts the other.
+    scope: Literal["manual", "automatic"] = "manual"
+
+
 @router.post("/risk/pause")
 async def risk_pause(request: Request, body: PauseBody) -> dict:
-    core(request).pause_trading(body.reason)
-    return core(request).risk.status()
+    changed = core(request).pause_trading(body.reason)
+    return {**core(request).risk.status(), "changed": changed}
 
 
 @router.post("/risk/resume")
-async def risk_resume(request: Request) -> dict:
-    core(request).resume_trading()
-    return core(request).risk.status()
+async def risk_resume(request: Request, body: ResumeBody | None = None) -> dict:
+    changed = core(request).resume_trading((body or ResumeBody()).scope)
+    return {**core(request).risk.status(), "changed": changed}
 
 
 # ------------------------------------------------------------------ analytics
@@ -236,7 +321,7 @@ async def analytics_portfolio(request: Request, hours: float = Query(24 * 7, gt=
 @router.get("/analytics/strategies")
 async def analytics_strategies(request: Request) -> dict:
     c = core(request)
-    rows = sorted(c.repo.closed_positions(c.broker.started_at, 10_000), key=lambda r: r["exit_time"])
+    rows = sorted(c.repo.closed_stats_rows(c.broker.started_at), key=lambda r: (r["exit_time"], r["id"]))
     curves: dict[str, list[dict[str, Any]]] = {}
     totals: dict[str, float] = {}
     for r in rows:

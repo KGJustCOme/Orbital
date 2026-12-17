@@ -32,10 +32,10 @@ describe("badges", () => {
   it("labels signals with direction text, not color alone", () => {
     const { container } = render(<SignalBadge c="STRONG_SELL" />);
     expect(container.textContent).toContain("▼");
-    expect(container.textContent).toContain("STRONG SELL");
+    expect(container.textContent).toContain("VENTA FUERTE");
   });
   it("renders explicit unavailable state", () => {
     const { container } = render(<Unavailable reason="stale" />);
-    expect(container.textContent).toContain("n/a");
+    expect(container.textContent).toContain("n/d");
   });
 });

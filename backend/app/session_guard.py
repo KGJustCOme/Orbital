@@ -79,3 +79,46 @@ class SessionGuard:
         await send({"type": "http.response.start", "status": status, "headers": [
             (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
         await send({"type": "http.response.body", "body": body})
+
+
+UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _origin_is_loopback(origin: str) -> bool:
+    """``Origin`` is ``scheme://host[:port]`` (or ``null`` for opaque origins, which is not loopback)."""
+    if "://" not in origin:
+        return False
+    return _host_ok(origin.split("://", 1)[1].split("/", 1)[0])
+
+
+class LocalOriginGuard:
+    """Browser-facing protection for the source/dev server (no session token).
+
+    * ``Host`` must be a loopback name (or one listed in ``extra_hosts``): blocks DNS rebinding.
+    * State-changing requests (POST/PUT/PATCH/DELETE) and WebSockets coming from a web page of
+      another site are refused: their ``Origin`` is not loopback, or ``Sec-Fetch-Site`` says
+      ``cross-site``. This stops a page open in the user's browser from silently stopping the
+      engine, resuming paused trading or resetting the simulated account (CSRF / WS hijacking).
+    * Programs on this computer that send neither header (curl, scripts) are not affected.
+    """
+
+    def __init__(self, app, extra_hosts: set[str] | None = None):
+        self.app = app
+        self.extra_hosts = {h.lower() for h in (extra_hosts or set())}
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            return await self.app(scope, receive, send)
+        headers = _headers(scope)
+        host = headers.get("host", "")
+        name = host if host.endswith("]") else host.rsplit(":", 1)[0]
+        if not (_host_ok(host) or name.lower() in self.extra_hosts):
+            return await SessionGuard._deny(scope, send, 421, "Invalid host")
+        unsafe = scope["type"] == "websocket" or scope.get("method", "GET").upper() in UNSAFE_METHODS
+        if unsafe:
+            origin = headers.get("origin")
+            if origin is not None and not _origin_is_loopback(origin):
+                return await SessionGuard._deny(scope, send, 403, "Cross-site request refused")
+            if headers.get("sec-fetch-site", "") == "cross-site":
+                return await SessionGuard._deny(scope, send, 403, "Cross-site request refused")
+        return await self.app(scope, receive, send)

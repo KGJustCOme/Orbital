@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import EquityChart from "../charts/EquityChart";
 import { api, type Position } from "../lib/api";
-import { price, strategyName, usd } from "../lib/format";
+import { num, price, strategyName, usd } from "../lib/format";
 import { useFetch, useLive } from "../lib/store";
 import { Banner, Icon, Seg } from "../components/ui";
 import { artTitle, useArt } from "../lib/art";
@@ -39,20 +39,20 @@ export default function Home() {
   const st = closed.data?.stats;
   const a = account;
   const whole = a ? usd(Math.trunc(a.equity), 0) : "—";
-  const cents = a ? (a.equity % 1).toFixed(2).slice(1) : "";
+  const cents = a ? `,${(a.equity % 1).toFixed(2).slice(2)}` : "";   // Spanish decimal comma
 
   return (
     <div className="page home">
       {conn !== "open" && <Banner kind="critical">Conexión con el servidor perdida. Reconectando…</Banner>}
-      {status?.risk.trading_paused && <Banner kind="warning">El motor de riesgo ha pausado las operaciones: {status.risk.pause_reason}. <Link to="/risk">Ver riesgo →</Link></Banner>}
+      {status?.risk.trading_paused && <Banner kind="warning">Operativa simulada en pausa: {status.risk.manual_pause ? `pausa manual (${status.risk.manual_pause.reason})` : ""}{status.risk.manual_pause && status.risk.automatic_pause ? " · " : ""}{status.risk.automatic_pause ? "pausa automática del motor de riesgo" : ""}. <Link to="/risk">Ver riesgo →</Link></Banner>}
 
       {/* ------------------------------------------------ hero */}
       <section className="hero-row">
         <div className="glass balance-card">
           <div className="kanji" aria-hidden>残高</div>
           <div className="hero-label">
-            Balance total
-            {a && <span className={`delta ${a.total_pnl >= 0 ? "pos" : "neg"}`}>{sgn(a.total_return_pct)}{Math.abs(a.total_return_pct).toFixed(2)}% desde el inicio</span>}
+            Valor total
+            {a && <span className={`delta ${a.total_pnl >= 0 ? "pos" : "neg"}`}>{sgn(a.total_return_pct)}{num(Math.abs(a.total_return_pct), 2)} % desde el inicio</span>}
           </div>
           <div className="hero-amount">{whole}<span className="cents">{cents}</span><span className="cur">USDT</span></div>
           <div className="hero-sub">
@@ -74,17 +74,17 @@ export default function Home() {
 
       <section className="glass chart-card">
         <div className="card-head">
-          <div><h3>Evolución del capital</h3><p>Equity de la cuenta simulada</p></div>
+          <div><h3>Evolución del capital</h3><p>Valor de la cuenta simulada</p></div>
           <Seg options={Object.keys(RANGES) as Range[]} value={range} onChange={setRange} label="Rango" />
         </div>
         <div className="chart-split">
           <EquityChart points={points} base={a?.initial_balance} height={280} />
           <div className="chart-metrics">
             <Metric label="Operaciones" value={st ? String(st.trades) : "—"} />
-            <Metric label="Acierto" value={st?.win_rate != null ? `${st.win_rate.toFixed(0)}%` : "—"} />
-            <Metric label="Factor de beneficio" value={st?.profit_factor != null ? (typeof st.profit_factor === "number" ? st.profit_factor.toFixed(2) : /inf/i.test(String(st.profit_factor)) ? "∞" : String(st.profit_factor)) : "—"} />
-            <Metric label="Drawdown" value={a ? `${a.drawdown_pct.toFixed(2)}%` : "—"} />
-            <Metric label="Exposición" value={a ? `${a.exposure_pct.toFixed(0)}%` : "—"} />
+            <Metric label="Acierto" value={st?.win_rate != null ? `${num(st.win_rate, 0)} %` : "—"} />
+            <Metric label="Factor de beneficio" value={st?.profit_factor != null ? (typeof st.profit_factor === "number" ? num(st.profit_factor, 2) : /inf/i.test(String(st.profit_factor)) ? "∞" : String(st.profit_factor)) : "—"} />
+            <Metric label="Caída" value={a ? `${num(a.drawdown_pct, 2)} %` : "—"} />
+            <Metric label="Exposición" value={a ? `${num(a.exposure_pct, 0)} %` : "—"} />
           </div>
         </div>
       </section>
@@ -167,7 +167,7 @@ function PositionCard({ p }: { p: Position }) {
       <div className="pos-top">
         <CoinAvatar symbol={p.symbol} />
         <div className="pos-name"><b>{c.name}</b><span>{strategyName(p.strategy)}</span></div>
-        <div className={`pos-pnl ${pnl >= 0 ? "up" : "down"}`}>{money(pnl)}<span>{p.unrealized_pct != null ? `${sgn(p.unrealized_pct)}${Math.abs(p.unrealized_pct).toFixed(2)}%` : ""}</span></div>
+        <div className={`pos-pnl ${pnl >= 0 ? "up" : "down"}`}>{money(pnl)}<span>{p.unrealized_pct != null ? `${sgn(p.unrealized_pct)}${num(Math.abs(p.unrealized_pct), 2)} %` : ""}</span></div>
       </div>
       <div className="pos-track" title="Recorrido entre stop y objetivo">
         <div className="pos-fill" style={{ width: `${prog * 100}%` }} />
@@ -200,7 +200,7 @@ function MarketRow({ symbol, price: px, change }: { symbol: string; price?: numb
       <CoinAvatar symbol={symbol} size={34} />
       <div className="mkt-name"><b>{c.name}</b><span>{c.base}</span></div>
       <Spark data={data} up={up} />
-      <div className="mkt-px"><b>{px != null ? price(px) : "—"}</b><span className={up ? "up" : "down"}>{change != null ? `${sgn(change)}${Math.abs(change).toFixed(2)}%` : "—"}</span></div>
+      <div className="mkt-px"><b>{px != null ? price(px) : "—"}</b><span className={up ? "up" : "down"}>{change != null ? `${sgn(change)}${num(Math.abs(change), 2)} %` : "—"}</span></div>
     </div>
   );
 }
@@ -234,7 +234,7 @@ function StrategyBars({ list }: { list: { id: string; name: string; enabled: boo
             <span className={`strat-pnl ${r.pnl >= 0 ? "up" : "down"}`}>{money(r.pnl)}</span>
           </div>
           <div className="strat-bar"><i style={{ width: `${Math.max(3, (Math.abs(r.pnl) / max) * 100)}%`, background: `linear-gradient(90deg, ${r.color}33, ${r.color})` }} /></div>
-          <div className="strat-meta">{r.stats.trades} operaciones · acierto {r.stats.win_rate != null ? `${r.stats.win_rate.toFixed(0)}%` : "—"} · {r.open_positions} abiertas</div>
+          <div className="strat-meta">{r.stats.trades} operaciones · acierto {r.stats.win_rate != null ? `${num(r.stats.win_rate, 0)} %` : "—"} · {r.open_positions} abiertas</div>
         </div>
       ))}
     </div>

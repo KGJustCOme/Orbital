@@ -15,9 +15,10 @@ import sqlite3
 import struct
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from ..config import LOG_DIR
 
@@ -252,6 +253,58 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX idx_fx_fetch_log_time ON fx_fetch_log(attempted_at);
     """,
+    # v3 — manual paper orders (idempotency + audit trail). STRICTLY ADDITIVE, same rules as v2.
+    # One row per client_order_id: a retried/double-clicked submission returns the stored outcome
+    # instead of executing twice. Rejected orders are stored too, with the reason.
+    """
+    CREATE TABLE paper_orders (
+        id INTEGER PRIMARY KEY,
+        client_order_id TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        symbol TEXT NOT NULL,
+        side TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
+        notional REAL,
+        position_id INTEGER,
+        ref_price REAL,
+        price_source TEXT,
+        price_ts INTEGER,
+        status TEXT NOT NULL CHECK (status IN ('filled', 'rejected')),
+        reason TEXT NOT NULL,
+        request TEXT NOT NULL
+    );
+    CREATE INDEX idx_paper_orders_created ON paper_orders(created_at);
+    """,
+    # v4 — persistent risk state + partial sells. STRICTLY ADDITIVE, same rules as v2.
+    # risk_state: one row (id = 1) with the manual pause and the automatic (rule) pause as two
+    # independent layers, plus the user's acknowledgements of automatic blocks, so a restart never
+    # silently re-enables simulated trading and a user decision survives restarts.
+    # position_splits: a partial sell closes a NEW position row for the sold quantity (its own
+    # entry fee share, exit, realized P&L) and reduces the open parent row; this table links them.
+    """
+    CREATE TABLE risk_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        manual_paused INTEGER NOT NULL DEFAULT 0 CHECK (manual_paused IN (0, 1)),
+        manual_reason TEXT,
+        manual_paused_at INTEGER,
+        auto_paused INTEGER NOT NULL DEFAULT 0 CHECK (auto_paused IN (0, 1)),
+        auto_kind TEXT,
+        auto_reason TEXT,
+        auto_paused_at INTEGER,
+        acknowledgements TEXT NOT NULL DEFAULT '{}',
+        disabled_strategies TEXT NOT NULL DEFAULT '{}',
+        updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE position_splits (
+        child_id INTEGER PRIMARY KEY REFERENCES positions(id),
+        parent_id INTEGER NOT NULL REFERENCES positions(id),
+        created_at INTEGER NOT NULL,
+        qty REAL NOT NULL CHECK (qty > 0),
+        client_order_id TEXT
+    );
+    CREATE INDEX idx_position_splits_parent ON position_splits(parent_id);
+    -- closed-position history sorted by exit time (read backwards = exit_time DESC, id DESC)
+    CREATE INDEX idx_positions_status_exit ON positions(status, exit_time);
+    """,
 ]
 
 V1_TABLES = ("settings", "candles", "tickers", "indicator_snapshots", "signals", "positions", "trades",
@@ -259,6 +312,11 @@ V1_TABLES = ("settings", "candles", "tickers", "indicator_snapshots", "signals",
 V2_NEW_TABLES = ("instruments", "market_bars", "market_quotes", "market_data_gaps", "fx_reference_rates",
                  "fx_fetch_log")
 V2_NEW_INDEXES = ("idx_fx_fetch_log_time",)
+V3_NEW_TABLES = ("paper_orders",)
+V3_NEW_INDEXES = ("idx_paper_orders_created",)
+V4_NEW_TABLES = ("risk_state", "position_splits")
+V4_NEW_INDEXES = ("idx_position_splits_parent", "idx_positions_status_exit")
+LATEST_SCHEMA = len(MIGRATIONS)
 
 
 class MigrationBackupError(RuntimeError):
@@ -386,6 +444,7 @@ class Database:
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._sp_seq = 0                                 # savepoint names for nested atomic() blocks
         self.last_backup: dict[str, Any] | None = None   # set when a pre-migration backup is written
         self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
@@ -554,14 +613,39 @@ class Database:
             return self._conn.execute(sql, params if isinstance(params, dict) else tuple(params))
 
     def executemany(self, sql: str, rows: Iterable[Iterable[Any]]) -> None:
+        with self.atomic() as conn:
+            conn.executemany(sql, rows)
+
+    @contextmanager
+    def atomic(self) -> Iterator[sqlite3.Connection]:
+        """All-or-nothing unit of work that may be nested.
+
+        The outermost call opens ``BEGIN IMMEDIATE`` and commits on success / rolls back on any
+        exception; a nested call (connection already inside a transaction, e.g. within
+        :meth:`transaction` or another ``atomic``) uses a SAVEPOINT so an inner failure undoes only
+        its own writes and the error still propagates. The connection lock is held throughout, so
+        no other thread can interleave writes with the unit of work.
+        """
         with self._lock:
-            self._conn.execute("BEGIN")
+            if self._conn.in_transaction:
+                self._sp_seq += 1
+                name = f"orbital_sp_{self._sp_seq}"
+                self._conn.execute(f"SAVEPOINT {name}")
+                try:
+                    yield self._conn
+                except BaseException:
+                    self._conn.execute(f"ROLLBACK TO {name}")
+                    self._conn.execute(f"RELEASE {name}")
+                    raise
+                self._conn.execute(f"RELEASE {name}")
+                return
+            self._conn.execute("BEGIN IMMEDIATE")
             try:
-                self._conn.executemany(sql, rows)
-                self._conn.execute("COMMIT")
-            except Exception:
+                yield self._conn
+            except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise
+            self._conn.execute("COMMIT")
 
     def transaction(self) -> "_Tx":
         return _Tx(self)

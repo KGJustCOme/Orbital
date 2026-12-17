@@ -1,5 +1,6 @@
 ﻿# Python
 .venv/
+.venv*/
 venv/
 __pycache__/
 *.py[cod]
@@ -35,6 +36,7 @@ Thumbs.db
 
 # Desktop build (scripts/build_desktop.ps1)
 desktop/.venv-build/
+desktop/.venv-build*/
 desktop/build/
 desktop/dist/
 desktop/release/

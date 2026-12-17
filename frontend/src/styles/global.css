@@ -327,3 +327,15 @@ details.expand > summary::-webkit-details-marker { display: none; }
 .toast.error { border-left-color: var(--critical); }
 :focus-visible { outline: 2px solid rgba(217,176,98,.6); outline-offset: 1px; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+/* ---- manual simulated order ticket ---- */
+.order-ticket { display: flex; flex-direction: column; gap: 12px; max-width: 760px; }
+.order-ticket .ticket-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.order-ticket .field { margin: 0; }
+.order-ticket .ticket-info { font-size: 12px; }
+.field-error { display: block; margin-top: 4px; color: #f6baba; font-size: 11.5px; }
+.input[aria-invalid="true"] { border-color: rgba(240,138,138,.6); }
+.ticket-result { font-size: 12.5px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line, rgba(255,255,255,.12)); }
+.ticket-result.up { background: rgba(159,224,184,.06); }
+.ticket-result.down { background: rgba(240,138,138,.07); }
+@media (max-width: 720px) { .order-ticket .ticket-row { grid-template-columns: 1fr; } }

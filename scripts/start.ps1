@@ -2,8 +2,13 @@
 param([int]$Port = 8765, [switch]$NoBrowser)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$py = Join-Path $root "backend\.venv\Scripts\python.exe"
-if (-not (Test-Path $py)) { throw "Virtual environment missing. Run scripts\setup.ps1 first." }
+. (Join-Path $PSScriptRoot "_python.ps1")
+$py = Get-OrbitalPythonOrExplain $root   # first venv that really runs on THIS computer
+$busy = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+if ($busy) {
+    $owner = (Get-Process -Id $busy[0].OwningProcess -ErrorAction SilentlyContinue).ProcessName
+    throw "Port $Port is already in use (process: $owner). Is ORBITAL already running? Use -Port <n> to pick another port."
+}
 if (-not (Test-Path (Join-Path $root "frontend\dist\index.html"))) {
     Write-Host "Frontend not built - building now..." -ForegroundColor Yellow
     Push-Location (Join-Path $root "frontend"); npm run build; Pop-Location

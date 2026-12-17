@@ -76,23 +76,30 @@ export function Badge({ kind = "", children, title }: { kind?: string; children:
   return <span className={`badge ${kind}`} title={title}>{children}</span>;
 }
 
+export const SIGNAL_ES: Record<string, string> = {
+  STRONG_BUY: "COMPRA FUERTE", BUY: "COMPRA", NEUTRAL: "NEUTRAL", SELL: "VENTA", STRONG_SELL: "VENTA FUERTE",
+};
 export function SignalBadge({ c }: { c: string }) {
   const kind = c.includes("BUY") ? "buy" : c.includes("SELL") ? "sell" : "";
   const arrow = c.includes("BUY") ? "▲" : c.includes("SELL") ? "▼" : "•";
-  return <Badge kind={`${kind} ${c.startsWith("STRONG") ? "strong" : ""}`}>{arrow} {c.replace("_", " ")}</Badge>;
+  return <Badge kind={`${kind} ${c.startsWith("STRONG") ? "strong" : ""}`}>{arrow} {SIGNAL_ES[c] ?? c.replace("_", " ")}</Badge>;
 }
 
 const STATUS_KIND: Record<string, string> = {
   executed: "good", rejected_risk: "critical", rejected: "critical", below_threshold: "", ignored: "",
   no_position: "", observed: "info", pending: "warning",
 };
+const STATUS_ES: Record<string, string> = {
+  executed: "ejecutada", rejected_risk: "rechazada por riesgo", rejected: "rechazada", below_threshold: "bajo el umbral",
+  ignored: "ignorada", no_position: "sin posición", observed: "observada", pending: "pendiente",
+};
 export function StatusBadge({ s }: { s: string }) {
-  return <Badge kind={STATUS_KIND[s] ?? ""}>{s.replace(/_/g, " ")}</Badge>;
+  return <Badge kind={STATUS_KIND[s] ?? ""}>{STATUS_ES[s] ?? s.replace(/_/g, " ")}</Badge>;
 }
 
 export function LevelBadge({ level }: { level: string }) {
   const map: Record<string, [string, string]> = {
-    error: ["critical", "✕ error"], critical: ["critical", "✕ critical"], warning: ["warning", "! warning"],
+    error: ["critical", "✕ error"], critical: ["critical", "✕ crítico"], warning: ["warning", "! aviso"],
     success: ["good", "✓ ok"], info: ["info", "i info"],
   };
   const [k, t] = map[level] ?? ["", level];
@@ -107,8 +114,23 @@ export function Empty({ children, icon = Icon.info }: { children: ReactNode; ico
   return <div className="empty"><span className="icon">{icon}</span><div>{children}</div></div>;
 }
 
+/** Loading placeholder that turns into a visible, retryable error instead of spinning forever. */
+export function LoadState({ error, rows = 4, onRetry }: { error?: string | null; rows?: number; onRetry?: () => void }) {
+  if (error) {
+    return (
+      <div className="empty" role="alert">
+        <span className="icon">{Icon.info}</span>
+        <div>No se han podido cargar los datos: {error}
+          {onRetry && <div style={{ marginTop: 8 }}><button className="btn sm" onClick={onRetry}>Reintentar</button></div>}
+        </div>
+      </div>
+    );
+  }
+  return <Skeleton rows={rows} />;
+}
+
 export function Unavailable({ reason }: { reason?: string | null }) {
-  return <span className="unavailable" title={reason ?? "Data unavailable"}>{NA} n/a</span>;
+  return <span className="unavailable" title={reason ?? "Dato no disponible"}>{NA} n/d</span>;
 }
 
 export function Banner({ kind, children }: { kind: "warning" | "critical" | "info"; children: ReactNode }) {
@@ -151,8 +173,8 @@ export function Confirm({ title, body, confirmLabel, danger, onConfirm, onClose,
         <div className="muted" style={{ fontSize: 12.5, marginBottom: 14 }}>{body}</div>
         {children}
         <div className="toolbar" style={{ justifyContent: "flex-end", marginTop: 14 }}>
-          <button className="btn ghost" onClick={onClose}>Cancel</button>
-          <button className={`btn ${danger ? "danger" : "primary"}`} onClick={onConfirm} autoFocus>{confirmLabel}</button>
+          <button type="button" className="btn ghost" onClick={onClose}>Cancelar</button>
+          <button type="button" className={`btn ${danger ? "danger" : "primary"}`} onClick={onConfirm} autoFocus>{confirmLabel}</button>
         </div>
       </div>
     </div>
@@ -199,7 +221,7 @@ export function DataTable<T>({ rows, columns, rowKey, onRowClick, selected, init
       return (va < vb ? -1 : va > vb ? 1 : 0) * sort.dir;
     });
   }, [rows, columns, sort]);
-  if (!rows.length) return <>{empty ?? <Empty>No records yet.</Empty>}</>;
+  if (!rows.length) return <>{empty ?? <Empty>Todavía no hay registros.</Empty>}</>;
   return (
     <div className={`table-wrap ${compact ? "compact" : ""}`} style={{ ["--table-max" as string]: maxHeight ? (typeof maxHeight === "number" ? `${maxHeight}px` : maxHeight) : "none" }}>
       <table className="data">

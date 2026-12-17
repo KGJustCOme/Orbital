@@ -12,7 +12,7 @@ from typing import Any
 
 from ..config import RiskSettings
 from ..paper_trading.broker import PaperBroker
-from ..paper_trading.metrics import trade_stats
+from ..paper_trading.metrics import merge_partials, trade_stats
 
 
 @dataclass
@@ -38,33 +38,104 @@ class PreTradeDecision:
 
 
 class RiskEngine:
+    """Two independent pause layers:
+
+    * ``manual_pause`` — set and cleared ONLY by an explicit user action.
+    * ``auto_pause``  — set by a rule (drawdown or loss-streak limit). It is never lifted by the
+      rule itself; the user acknowledges it explicitly. An acknowledgement is remembered in
+      ``acks`` so the same, unchanged condition does not re-pause trading a few seconds later; the
+      rule re-arms when the condition gets worse (a new loss in the streak, a deeper drawdown) or
+      clears and happens again. Strategy degradation blocks follow the same acknowledgement rule.
+
+    The whole state round-trips through ``to_state()`` / ``load_state()`` so the core can persist
+    it (table ``risk_state``): a restart never silently re-enables simulated trading.
+    """
+
+    DRAWDOWN_REARM_PP = 1.0   # an acknowledged drawdown pause re-arms if the drawdown deepens by 1 pp
+
     def __init__(self, settings: RiskSettings):
         self.settings = settings
-        self.trading_paused = False
-        self.pause_reason: str | None = None
-        self.paused_at: int | None = None
+        self.manual_pause: dict[str, Any] | None = None   # {"reason", "at"}
+        self.auto_pause: dict[str, Any] | None = None     # {"kind", "reason", "at", "value"}
+        self.acks: dict[str, float] = {}                  # "loss_streak" | "drawdown" | "strategy:<id>"
         self.blocked_symbols: dict[str, str] = {}
         self.disabled_strategies: dict[str, str] = {}
         self.warnings: dict[str, RiskEvent] = {}   # active warnings by key
 
+    # ------------------------------------------------------------- derived (backwards compatible)
+    @property
+    def trading_paused(self) -> bool:
+        return self.manual_pause is not None or self.auto_pause is not None
+
+    @property
+    def pause_reason(self) -> str | None:
+        parts = []
+        if self.manual_pause:
+            parts.append(f"manual pause: {self.manual_pause['reason']}")
+        if self.auto_pause:
+            parts.append(f"automatic pause: {self.auto_pause['reason']}")
+        return "; ".join(parts) or None
+
+    @property
+    def paused_at(self) -> int | None:
+        ats = [p["at"] for p in (self.manual_pause, self.auto_pause) if p]
+        return min(ats) if ats else None
+
+    # ------------------------------------------------------------- persistence
+    def to_state(self) -> dict[str, Any]:
+        return {"manual_pause": dict(self.manual_pause) if self.manual_pause else None,
+                "auto_pause": dict(self.auto_pause) if self.auto_pause else None,
+                "acks": dict(self.acks), "disabled_strategies": dict(self.disabled_strategies)}
+
+    def load_state(self, st: dict[str, Any] | None) -> None:
+        st = st or {}
+        self.manual_pause = dict(st["manual_pause"]) if st.get("manual_pause") else None
+        self.auto_pause = dict(st["auto_pause"]) if st.get("auto_pause") else None
+        self.acks = dict(st.get("acks") or {})
+        self.disabled_strategies = dict(st.get("disabled_strategies") or {})
+
     # ------------------------------------------------------------- controls
-    def pause(self, ts: int, reason: str, kind: str = "manual_pause") -> RiskEvent | None:
-        if self.trading_paused:
+    def pause(self, ts: int, reason: str, kind: str = "manual_pause", value: float | None = None) -> RiskEvent | None:
+        """Idempotent: pausing an already paused layer changes nothing and returns None."""
+        if kind == "manual_pause":
+            if self.manual_pause:
+                return None
+            self.manual_pause = {"reason": reason, "at": ts}
+            return RiskEvent(ts, "critical", kind, f"Simulated trading paused manually: {reason}", "pause_trading",
+                             {"layer": "manual"})
+        if self.auto_pause:
             return None
-        self.trading_paused, self.pause_reason, self.paused_at = True, reason, ts
-        return RiskEvent(ts, "critical", kind, f"Simulated trading paused: {reason}", "pause_trading")
+        self.auto_pause = {"kind": kind, "reason": reason, "at": ts, "value": value}
+        return RiskEvent(ts, "critical", kind, f"Simulated trading paused automatically: {reason}", "pause_trading",
+                         {"layer": "automatic", "value": value})
 
-    def resume(self, ts: int, by: str = "user") -> RiskEvent | None:
-        if not self.trading_paused:
-            return None
-        prev = self.pause_reason
-        self.trading_paused, self.pause_reason, self.paused_at = False, None, None
-        return RiskEvent(ts, "info", "resume", f"Simulated trading resumed by {by} (was paused: {prev})",
-                         "resume_trading")
+    def resume(self, ts: int, by: str = "user", scope: str = "manual") -> list[RiskEvent]:
+        """Lift the ``manual`` pause, acknowledge the ``automatic`` one, or ``all``. Idempotent:
+        a layer that is not active is left alone. Lifting the manual pause never touches the
+        automatic one (and vice versa)."""
+        if scope not in ("manual", "automatic", "all"):
+            raise ValueError(f"unknown resume scope {scope!r}")
+        events: list[RiskEvent] = []
+        if scope in ("manual", "all") and self.manual_pause:
+            prev = self.manual_pause["reason"]
+            self.manual_pause = None
+            events.append(RiskEvent(ts, "info", "resume", f"Manual pause lifted by {by} (was: {prev})",
+                                    "resume_trading", {"layer": "manual"}))
+        if scope in ("automatic", "all") and self.auto_pause:
+            prev = self.auto_pause
+            self.auto_pause = None
+            ack_key = {"loss_streak_limit": "loss_streak", "drawdown_limit": "drawdown"}.get(prev["kind"])
+            if ack_key and prev.get("value") is not None:
+                self.acks[ack_key] = float(prev["value"])
+            events.append(RiskEvent(ts, "info", "resume", f"Automatic pause acknowledged by {by} (was: {prev['reason']})",
+                                    "resume_trading", {"layer": "automatic", "kind": prev["kind"]}))
+        return events
 
-    def enable_strategy(self, ts: int, strategy: str) -> RiskEvent | None:
+    def enable_strategy(self, ts: int, strategy: str, closed_trades: int | None = None) -> RiskEvent | None:
         if self.disabled_strategies.pop(strategy, None) is None:
             return None
+        if closed_trades is not None:
+            self.acks[f"strategy:{strategy}"] = float(closed_trades)
         return RiskEvent(ts, "info", "strategy_reenabled", f"Strategy {strategy} re-enabled for simulated trading",
                          "enable_strategy", {"strategy": strategy})
 
@@ -77,7 +148,10 @@ class RiskEngine:
         def check(name: str, ok: bool, detail: str) -> None:
             checks.append({"name": name, "ok": ok, "detail": detail})
 
-        check("Trading not paused", not self.trading_paused, self.pause_reason or "active")
+        check("Manual pause", self.manual_pause is None,
+              f"paused manually: {self.manual_pause['reason']}" if self.manual_pause else "not paused")
+        check("Automatic pause", self.auto_pause is None,
+              f"paused automatically: {self.auto_pause['reason']}" if self.auto_pause else "not paused")
         check("Strategy enabled", strategy not in self.disabled_strategies,
               self.disabled_strategies.get(strategy, "ok"))
         check("Symbol tradeable", symbol not in self.blocked_symbols, self.blocked_symbols.get(symbol, "ok"))
@@ -98,32 +172,48 @@ class RiskEngine:
         return PreTradeDecision(not failed and max_value > 0, max_value, reason, checks)
 
     # ------------------------------------------------------------ portfolio
-    def evaluate_portfolio(self, broker: PaperBroker, closed: list[dict[str, Any]], ts: int) -> list[RiskEvent]:
+    def evaluate_portfolio(self, broker: PaperBroker, closed: list[dict[str, Any]], ts: int,
+                           merged: bool = False) -> list[RiskEvent]:
+        """``closed``: EVERY closed position of the account (never a page of them). The parts of a
+        partial sell are merged per position, so splitting a sale does not inflate loss streaks or
+        degradation counts. ``merged=True``: ``closed`` is already ``merge_partials`` output
+        (newest exit first)."""
         s = self.settings
+        if not merged:
+            closed = merge_partials(closed)
         events: list[RiskEvent] = []
         dd = broker.drawdown_pct()
         if dd >= s.max_drawdown_pct:
             events += self._warn("drawdown", ts, "critical", f"Simulated drawdown {dd:.2f}% reached limit "
                                  f"{s.max_drawdown_pct}%", {"drawdown_pct": dd})
-            if s.pause_on_limit:
-                e = self.pause(ts, f"max drawdown {dd:.2f}% >= {s.max_drawdown_pct}%", "drawdown_limit")
+            acked = self.acks.get("drawdown")
+            if s.pause_on_limit and (acked is None or dd >= acked + self.DRAWDOWN_REARM_PP):
+                e = self.pause(ts, f"max drawdown {dd:.2f}% >= {s.max_drawdown_pct}%", "drawdown_limit", dd)
                 events += [e] if e else []
         elif dd >= s.max_drawdown_pct * 0.7:
             events += self._warn("drawdown", ts, "warning", f"Simulated drawdown {dd:.2f}% is at 70% of the limit",
                                  {"drawdown_pct": dd})
         else:
             events += self._clear("drawdown", ts)
+        if dd < s.max_drawdown_pct:
+            self.acks.pop("drawdown", None)       # condition cleared: a new breach pauses again
 
-        stats = trade_stats(closed)
-        streak = stats["current_consecutive_losses"]
+        streak = 0                                    # newest first: losses until the first win
+        for t in closed:
+            if t["realized_pnl"] > 0:
+                break
+            streak += 1
         if streak >= s.max_consecutive_losses:
             events += self._warn("loss_streak", ts, "critical", f"{streak} consecutive simulated losses",
                                  {"streak": streak})
-            if s.pause_on_limit:
-                e = self.pause(ts, f"{streak} consecutive losses >= {s.max_consecutive_losses}", "loss_streak_limit")
+            acked = self.acks.get("loss_streak")
+            if s.pause_on_limit and (acked is None or streak > acked):
+                e = self.pause(ts, f"{streak} consecutive losses >= {s.max_consecutive_losses}", "loss_streak_limit",
+                               streak)
                 events += [e] if e else []
         else:
             events += self._clear("loss_streak", ts)
+            self.acks.pop("loss_streak", None)
 
         exp = broker.exposure_pct()
         if exp > s.max_total_exposure_pct * 1.02:   # tolerance for mark-to-market drift
@@ -133,14 +223,23 @@ class RiskEngine:
             events += self._clear("exposure", ts)
 
         # strategy degradation over each strategy's most recent trades
-        by_strat: dict[str, list[dict[str, Any]]] = {}
+        # one pass over the newest-first list: per strategy, its count and its most recent trades
+        window = max(20, s.degradation_min_trades)
+        counts: dict[str, int] = {}
+        recent_by: dict[str, list[dict[str, Any]]] = {}
         for t in closed:
-            by_strat.setdefault(t["strategy"], []).append(t)
-        for strat, trades in by_strat.items():
-            recent = sorted(trades, key=lambda t: t.get("exit_time") or 0)[-max(20, s.degradation_min_trades):]
+            k = t["strategy"]
+            counts[k] = counts.get(k, 0) + 1
+            if counts[k] <= window:
+                recent_by.setdefault(k, []).append(t)
+        for strat, recent in recent_by.items():
             st = trade_stats(recent)
+            acked = self.acks.get(f"strategy:{strat}")
+            if acked is not None and counts[strat] > acked:
+                self.acks.pop(f"strategy:{strat}", None)   # new trades since the user re-enabled it
+                acked = None
             if (st["trades"] >= s.degradation_min_trades and (st["win_rate"] or 0) < s.degradation_min_win_rate
-                    and (st["expectancy"] or 0) < 0 and strat not in self.disabled_strategies):
+                    and (st["expectancy"] or 0) < 0 and strat not in self.disabled_strategies and acked is None):
                 msg = (f"Strategy {strat} degraded: win rate {st['win_rate']:.0f}% over {st['trades']} recent "
                        f"trades, expectancy {st['expectancy']:.2f} USDT")
                 self.disabled_strategies[strat] = msg
@@ -195,6 +294,9 @@ class RiskEngine:
     def status(self) -> dict[str, Any]:
         return {
             "trading_paused": self.trading_paused, "pause_reason": self.pause_reason, "paused_at": self.paused_at,
+            "manual_pause": dict(self.manual_pause) if self.manual_pause else None,
+            "automatic_pause": dict(self.auto_pause) if self.auto_pause else None,
+            "acknowledgements": dict(self.acks),
             "blocked_symbols": dict(self.blocked_symbols), "disabled_strategies": dict(self.disabled_strategies),
             "active_warnings": [w.to_dict() for w in self.warnings.values()],
             "limits": self.settings.model_dump(),

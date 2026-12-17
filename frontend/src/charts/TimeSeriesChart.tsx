@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AreaSeries, BaselineSeries, LineSeries, createChart, type Time } from "lightweight-charts";
 import { baseChartOptions, toTime } from "./PriceChart";
-import { dateTime } from "../lib/format";
+import { dateTime, num } from "../lib/format";
 
 export const SERIES = ["#f5f5f4", "#d9b062", "#9fe0b8", "#c8c8c2", "#e9cf94", "#6f6f69", "#9a9a94", "#f09a9a"];
 
@@ -14,10 +14,13 @@ interface Props {
   baseline?: number;
   format?: (v: number) => string;
   emptyText?: string;
+  /** Break the line where consecutive points are further apart than this (ms): no data was recorded
+   *  there (e.g. ORBITAL was closed), so the chart must not draw a continuous path through it. */
+  gapMs?: number;
 }
 
 /** Single-axis time series chart with crosshair tooltip and legend (>= 2 series). */
-export default function TimeSeriesChart({ series, height = 260, kind = "line", baseline = 0, format = (v) => v.toFixed(2), emptyText = "No data yet." }: Props) {
+export default function TimeSeriesChart({ series, height = 260, kind = "line", baseline = 0, format = (v) => num(v, 2), emptyText = "Todavía no hay datos.", gapMs }: Props) {
   const box = useRef<HTMLDivElement>(null);
   // formatter via ref so inline lambdas from callers don't rebuild the chart on every render
   const fmtRef = useRef(format);
@@ -28,25 +31,32 @@ export default function TimeSeriesChart({ series, height = 260, kind = "line", b
   useEffect(() => {
     if (!box.current || !hasData) return;
     const chart = createChart(box.current, { ...baseChartOptions(height), handleScale: { axisPressedMouseMove: { time: true, price: false } } });
-    const apis = series.map((s, i) => {
+    const apis = series.flatMap((s, i) => {
       const color = s.color ?? SERIES[i % SERIES.length];
-      const data = dedupe(s.points.map((p) => ({ time: toTime(p.t) as Time, value: p.v })));
+      const all = dedupe(s.points.map((p) => ({ time: toTime(p.t) as Time, value: p.v })));
       const priceFormat = { type: "custom" as const, formatter: (v: number) => fmtRef.current(v) };
-      let api;
-      if (kind === "baseline") {
-        api = chart.addSeries(BaselineSeries, { baseValue: { type: "price", price: baseline }, lineWidth: 2, priceFormat,
-          topLineColor: "#9fe0b8", topFillColor1: "rgba(159,224,184,0.22)", topFillColor2: "rgba(159,224,184,0.02)",
-          bottomLineColor: "#f09a9a", bottomFillColor1: "rgba(240,154,154,0.02)", bottomFillColor2: "rgba(240,154,154,0.22)", priceLineVisible: false });
-      } else if (kind === "drawdown") {
-        api = chart.addSeries(AreaSeries, { lineColor: "#f09a9a", topColor: "rgba(240,154,154,0.05)", bottomColor: "rgba(240,154,154,0.28)",
-          lineWidth: 2, priceFormat, invertFilledArea: true, priceLineVisible: false } as never);
-      } else if (kind === "area") {
-        api = chart.addSeries(AreaSeries, { lineColor: color, topColor: `${color}40`, bottomColor: `${color}05`, lineWidth: 2, priceFormat, priceLineVisible: false });
-      } else {
-        api = chart.addSeries(LineSeries, { color, lineWidth: 2, priceFormat, priceLineVisible: false, lastValueVisible: series.length <= 4 });
-      }
-      api.setData(data);
-      return { api, s, color };
+      // One chart series per contiguous segment: lightweight-charts would draw a line straight through a
+      // whitespace point, so separate series are the only way to show "no data recorded here".
+      const segments = splitAtGaps(all, gapMs);
+      return segments.map((data, k) => {
+        const last = k === segments.length - 1;
+        let api;
+        if (kind === "baseline") {
+          api = chart.addSeries(BaselineSeries, { baseValue: { type: "price", price: baseline }, lineWidth: 2, priceFormat,
+            topLineColor: "#9fe0b8", topFillColor1: "rgba(159,224,184,0.22)", topFillColor2: "rgba(159,224,184,0.02)",
+            bottomLineColor: "#f09a9a", bottomFillColor1: "rgba(240,154,154,0.02)", bottomFillColor2: "rgba(240,154,154,0.22)", priceLineVisible: false,
+            lastValueVisible: last });
+        } else if (kind === "drawdown") {
+          api = chart.addSeries(AreaSeries, { lineColor: "#f09a9a", topColor: "rgba(240,154,154,0.05)", bottomColor: "rgba(240,154,154,0.28)",
+            lineWidth: 2, priceFormat, invertFilledArea: true, priceLineVisible: false, lastValueVisible: last } as never);
+        } else if (kind === "area") {
+          api = chart.addSeries(AreaSeries, { lineColor: color, topColor: `${color}40`, bottomColor: `${color}05`, lineWidth: 2, priceFormat, priceLineVisible: false, lastValueVisible: last });
+        } else {
+          api = chart.addSeries(LineSeries, { color, lineWidth: 2, priceFormat, priceLineVisible: false, lastValueVisible: last && series.length <= 4 });
+        }
+        api.setData(data);
+        return { api, s, color };
+      });
     });
     chart.timeScale().fitContent();
     chart.subscribeCrosshairMove((p) => {
@@ -60,7 +70,7 @@ export default function TimeSeriesChart({ series, height = 260, kind = "line", b
       setTip({ x: p.point.x, y: p.point.y, time: dateTime(utc + new Date(utc).getTimezoneOffset() * 60000), rows });
     });
     return () => chart.remove();
-  }, [series, height, kind, baseline, hasData]);
+  }, [series, height, kind, baseline, hasData, gapMs]);
 
   if (!hasData) return <div className="empty" style={{ height }}>{emptyText}</div>;
   const w = box.current?.clientWidth ?? 600;
@@ -86,7 +96,20 @@ export default function TimeSeriesChart({ series, height = 260, kind = "line", b
   );
 }
 
-function dedupe<T extends { time: Time }>(pts: T[]): T[] {
+/** Split a sorted series wherever consecutive points are more than ``gapMs`` apart. */
+export function splitAtGaps<T extends { time: Time }>(pts: T[], gapMs?: number): T[][] {
+  if (!pts.length) return [];
+  if (!gapMs) return [pts];
+  const gapS = gapMs / 1000;
+  const out: T[][] = [[pts[0]]];
+  for (let i = 1; i < pts.length; i++) {
+    if ((pts[i].time as number) - (pts[i - 1].time as number) > gapS) out.push([]);
+    out[out.length - 1].push(pts[i]);
+  }
+  return out;
+}
+
+export function dedupe<T extends { time: Time }>(pts: T[]): T[] {
   const m = new Map<number, T>();
   for (const p of pts) m.set(p.time as number, p);
   return [...m.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v);

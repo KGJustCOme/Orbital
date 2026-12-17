@@ -40,8 +40,9 @@ def test_drawdown_pauses_and_resume_records_reason():
     assert any(e.kind == "drawdown_limit" and e.action == "pause_trading" for e in events)
     assert r.evaluate_portfolio(b, [], 2) == []          # no duplicate events
     assert not r.pre_trade(b, "A/USDT", "s", 1).allowed
-    ev = r.resume(3)
-    assert ev and not r.trading_paused and "drawdown" in ev.message
+    assert r.resume(3) == [] and r.trading_paused          # lifting the manual layer leaves the automatic pause
+    evs = r.resume(3, scope="automatic")
+    assert evs and not r.trading_paused and "drawdown" in evs[0].message
 
 
 def test_consecutive_losses_and_degradation():

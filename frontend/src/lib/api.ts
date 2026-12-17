@@ -21,14 +21,46 @@ export interface EngineStatus {
   name: string; version: string; state: "stopped" | "starting" | "running" | "paused" | "stopping" | "error";
   state_reason: string | null; started_at: number | null; uptime_s: number; strategies_active: string[];
   counters: Record<string, number>; market: MarketStatus;
-  risk: { trading_paused: boolean; pause_reason: string | null; blocked_symbols: number; disabled_strategies: string[] };
+  risk: { trading_paused: boolean; pause_reason: string | null; blocked_symbols: number; disabled_strategies: string[];
+    manual_pause?: ManualPause | null; automatic_pause?: AutomaticPause | null };
   ws_clients: number; simulation_only: boolean;
+}
+
+/** Pause set by the user: lifted only by the user (persists across restarts). */
+export interface ManualPause { reason: string; at: number }
+/** Pause set by a risk rule: the user acknowledges it; the rule re-arms if the condition worsens. */
+export interface AutomaticPause { kind: string; reason: string; at: number; value: number | null }
+
+/** Unique key for one order submission: reused on retry so the backend never executes it twice. */
+export function newClientOrderId(): string {
+  const c = globalThis.crypto as Crypto | undefined;
+  const rnd = c?.randomUUID ? c.randomUUID().replace(/-/g, "") : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+  return `ui-${rnd}`.slice(0, 64);
 }
 
 export interface Account {
   cash: number; initial_balance: number; equity: number; positions_value: number; unrealized_pnl: number;
   realized_pnl: number; total_pnl: number; total_return_pct: number; fees_paid: number; peak_equity: number;
   drawdown_pct: number; exposure_pct: number; open_positions: number; started_at: number; simulated: true;
+  /** open positions valued at entry price because no live price arrived since (re)start */
+  stale_positions?: number;
+}
+
+/** A manual SIMULATED order as stored by the backend (accepted or rejected, with the reason). */
+export interface PaperOrder {
+  id: number; client_order_id: string; created_at: number; symbol: string; side: "BUY" | "SELL";
+  notional: number | null; position_id: number | null; ref_price: number | null; price_source: string | null;
+  price_ts: number | null; status: "filled" | "rejected"; reason: string; request: Record<string, unknown>;
+  duplicate?: boolean; simulated?: true; account?: Account;
+  /** SELL only: whether part of the position stays open, the closed row and the open quantity now */
+  partial?: boolean; closed_position_id?: number; remaining_qty?: number | null;
+}
+
+export interface ManualOrderRequest {
+  client_order_id: string; symbol: string; side: "BUY" | "SELL"; notional?: number; position_id?: number;
+  stop_price?: number; take_profit?: number;
+  /** SELL: quantity to sell, or percent of the open quantity; neither = the whole position */
+  qty?: number; percent?: number;
 }
 
 export interface Position {
@@ -37,6 +69,10 @@ export interface Position {
   signal_id: number | null; last_price?: number | null; market_value?: number; unrealized_pnl?: number;
   unrealized_pct?: number; exit_price?: number | null; exit_time?: number | null; exit_fee?: number | null;
   exit_reason?: string | null; realized_pnl?: number | null; return_pct?: number | null; r_multiple?: number | null;
+  /** true while no live price has arrived since (re)start: valued at the entry price */
+  price_stale?: boolean; last_price_at?: number | null;
+  /** closed rows created by a partial sell: id of the position they were sold from */
+  partial_of?: number | null;
 }
 
 export interface Condition { name: string; met: boolean; weight: number; detail: string }
@@ -109,7 +145,7 @@ export interface BacktestSummary {
 }
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) { super(message); }
+  constructor(public status: number, message: string, public body?: unknown) { super(message); }
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -117,17 +153,19 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...init });
   } catch {
-    throw new ApiError(0, "Backend unreachable — is ORBITAL running?");
+    throw new ApiError(0, "No se puede conectar con el backend: ¿está ORBITAL en marcha?");
   }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
+    let body: unknown;
     try {
-      const body = await res.json();
-      msg = typeof body.detail === "string" ? body.detail
-        : Array.isArray(body.detail) ? body.detail.map((d: { loc?: unknown[]; msg: string }) => `${(d.loc ?? []).join(".")}: ${d.msg}`).join("; ")
+      body = await res.json();
+      const detail = (body as { detail?: unknown }).detail;
+      msg = typeof detail === "string" ? detail
+        : Array.isArray(detail) ? detail.map((d: { loc?: unknown[]; msg: string }) => `${(d.loc ?? []).filter((x) => x !== "body").join(".")}: ${d.msg}`).join("; ")
         : msg;
     } catch { /* non-JSON error */ }
-    throw new ApiError(res.status, msg);
+    throw new ApiError(res.status, msg, body);
   }
   return res.json() as Promise<T>;
 }
@@ -152,11 +190,14 @@ export const api = {
     request<Signal[]>(`/api/signals${q(p)}`),
   account: () => request<Account>("/api/paper/account"),
   positions: () => request<Position[]>("/api/paper/positions"),
-  closed: (limit = 500) => request<{ positions: Position[]; stats: TradeStats }>(`/api/paper/closed${q({ limit })}`),
-  trades: (limit = 500) => request<{ id: number; position_id: number; symbol: string; strategy: string; side: string; qty: number; ref_price: number; fill_price: number; value: number; fee: number; slippage_cost: number; ts: number; reason: string }[]>(`/api/paper/trades${q({ limit })}`),
+  closed: (limit = 500) => request<{ positions: Position[]; total?: number; stats: TradeStats }>(`/api/paper/closed${q({ limit })}`),
+  trades: (limit = 500, before_id?: number) => request<{ id: number; position_id: number; symbol: string; strategy: string; side: string; qty: number; ref_price: number; fill_price: number; value: number; fee: number; slippage_cost: number; ts: number; reason: string }[]>(`/api/paper/trades${q({ limit, before_id })}`),
+  orders: (limit = 100) => request<PaperOrder[]>(`/api/paper/orders${q({ limit })}`),
+  placeOrder: (body: ManualOrderRequest) => request<PaperOrder>("/api/paper/orders", { method: "POST", body: JSON.stringify(body) }),
   reset: (initial_balance?: number) => request<Account>("/api/paper/reset", { method: "POST", body: JSON.stringify({ confirm: true, initial_balance }) }),
   risk: () => request<{
     trading_paused: boolean; pause_reason: string | null; paused_at: number | null; blocked_symbols: Record<string, string>;
+    manual_pause: ManualPause | null; automatic_pause: AutomaticPause | null; acknowledgements: Record<string, number>;
     disabled_strategies: Record<string, string>; active_warnings: RiskEvent[]; limits: Record<string, number | boolean>;
     metrics: { equity: number; exposure_pct: number; drawdown_pct: number; peak_equity: number; open_positions: number;
       exposure_by_asset: Record<string, { value: number; pct: number }>; consecutive_losses: number;
@@ -164,7 +205,8 @@ export const api = {
     events: RiskEvent[];
   }>("/api/risk"),
   pauseTrading: (reason: string) => request("/api/risk/pause", { method: "POST", body: JSON.stringify({ reason }) }),
-  resumeTrading: () => request("/api/risk/resume", { method: "POST" }),
+  /** "manual" lifts the user's pause; "automatic" acknowledges the rule-based pause. Never both at once. */
+  resumeTrading: (scope: "manual" | "automatic" = "manual") => request<{ changed: boolean }>("/api/risk/resume", { method: "POST", body: JSON.stringify({ scope }) }),
   portfolio: (hours = 168) => request<{ snapshots: Snapshot[]; initial_balance: number }>(`/api/analytics/portfolio${q({ hours })}`),
   strategyCurves: () => request<{ curves: Record<string, { t: number; pnl: number }[]> }>("/api/analytics/strategies"),
   logs: (p: { limit?: number; level?: string; category?: string; before_id?: number } = {}) => request<LogEntry[]>(`/api/logs${q(p)}`),

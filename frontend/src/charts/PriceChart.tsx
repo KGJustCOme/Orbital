@@ -4,7 +4,7 @@ import {
   type IChartApi, type SeriesMarker, type Time, type UTCTimestamp,
 } from "lightweight-charts";
 import type { CandleResponse } from "../lib/api";
-import { price as fmtPrice, num, compact, dateTime } from "../lib/format";
+import { price as fmtPrice, num, compact, dateTime, pct, LOCALE } from "../lib/format";
 
 export const CHART_COLORS = {
   up: "#9fe0b8", down: "#f09a9a", text: "#77776f", grid: "rgba(255,255,255,0.04)", border: "rgba(255,255,255,0.08)",
@@ -24,6 +24,8 @@ export function baseChartOptions(height: number) {
       panes: { separatorColor: CHART_COLORS.border, separatorHoverColor: "rgba(217,176,98,0.25)", enableResize: true } },
     grid: { vertLines: { color: CHART_COLORS.grid }, horzLines: { color: CHART_COLORS.grid } },
     rightPriceScale: { borderColor: CHART_COLORS.border },
+    // Spanish date labels and decimal comma on the axes (series with a custom formatter keep theirs)
+    localization: { locale: LOCALE, priceFormatter: (p: number) => fmtPrice(p) },
     timeScale: { borderColor: CHART_COLORS.border, timeVisible: true, secondsVisible: false, rightOffset: 4 },
     crosshair: { mode: CrosshairMode.Normal,
       vertLine: { color: CHART_COLORS.crosshair, labelBackgroundColor: "#1a1a1a", style: LineStyle.Dashed },
@@ -116,7 +118,7 @@ export default function PriceChart({ data, height = 560, showEma = true, showBan
       i = Math.min(i, ind.rsi.length - 1);
       const out: Record<string, string> = {
         time: dateTime(c.t), O: fmtPrice(c.o), H: fmtPrice(c.h), L: fmtPrice(c.l), C: fmtPrice(c.c), Vol: compact(c.v),
-        chg: `${(((c.c - c.o) / c.o) * 100).toFixed(2)}%`,
+        chg: pct(((c.c - c.o) / c.o) * 100),
       };
       if (showEma) { out.EMA9 = fmtPrice(ind.ema_fast[i]); out.EMA21 = fmtPrice(ind.ema_mid[i]); out.EMA200 = fmtPrice(ind.ema_trend[i]); }
       if (showOscillators) { out.RSI = num(ind.rsi[i], 1); out.MACD = num(ind.macd_hist[i], 4); }
@@ -136,13 +138,13 @@ export default function PriceChart({ data, height = 560, showEma = true, showBan
       {legend && (
         <div className="mono" style={{ position: "absolute", top: 6, left: 10, zIndex: 3, fontSize: 11, display: "flex", gap: 10, flexWrap: "wrap", pointerEvents: "none", color: "var(--text-secondary)", maxWidth: "88%" }}>
           <span style={{ color: "var(--text-primary)" }}>{legend.time}</span>
-          {["O", "H", "L", "C"].map((k) => <span key={k}><span className="dim">{k}</span> {legend[k]}</span>)}
-          <span className={legend.chg.startsWith("-") ? "down" : "up"}>{legend.chg}</span>
+          {([["O", "A"], ["H", "Máx"], ["L", "Mín"], ["C", "C"]] as const).map(([k, l]) => <span key={k} title={{ O: "Apertura", H: "Máximo", L: "Mínimo", C: "Cierre" }[k]}><span className="dim">{l}</span> {legend[k]}</span>)}
+          <span className={legend.chg.startsWith("−") || legend.chg.startsWith("-") ? "down" : "up"}>{legend.chg}</span>
           <span><span className="dim">Vol</span> {legend.Vol}</span>
           {legend.EMA9 && <><span style={{ color: CHART_COLORS.ema9 }}>EMA9 {legend.EMA9}</span><span style={{ color: CHART_COLORS.ema21 }}>EMA21 {legend.EMA21}</span><span style={{ color: CHART_COLORS.ema200 }}>EMA200 {legend.EMA200}</span></>}
           {legend.RSI && <span><span className="dim">RSI</span> {legend.RSI}</span>}
           {legend.MACD && <span><span className="dim">MACD-H</span> {legend.MACD}</span>}
-          {legend.state && <span className="badge warning" style={{ padding: "0 5px" }}>forming bar</span>}
+          {legend.state && <span className="badge warning" style={{ padding: "0 5px" }}>vela en formación</span>}
         </div>
       )}
       <div ref={box} style={{ height }} aria-label={`${data.symbol} ${data.timeframe} candlestick chart`} role="img" />

@@ -19,6 +19,10 @@ class Repository:
     def __init__(self, db: Database):
         self.db = db
 
+    def atomic(self):
+        """Nested-safe transaction (see Database.atomic); used by the broker for each fill."""
+        return self.db.atomic()
+
     # ---------------------------------------------------------------- settings
     def load_settings(self) -> Settings:
         row = self.db.query_one("SELECT value FROM settings WHERE key='app'")
@@ -163,19 +167,91 @@ class Repository:
         return True
 
     def closed_positions(self, since: int, limit: int = 1000, strategy: str | None = None) -> list[dict[str, Any]]:
-        sql, p = "SELECT * FROM positions WHERE status='closed' AND entry_time >= ?", [since]
+        sql = ("SELECT positions.*, s.parent_id AS partial_of FROM positions "
+               "LEFT JOIN position_splits s ON s.child_id = positions.id "
+               "WHERE status='closed' AND entry_time >= ?")
+        p: list[Any] = [since]
         if strategy:
             sql += " AND strategy=?"
             p.append(strategy)
-        sql += " ORDER BY exit_time DESC LIMIT ?"
+        sql += " ORDER BY exit_time DESC, positions.id DESC LIMIT ?"
         p.append(limit)
         return self.db.query(sql, p)
 
-    def list_trades(self, since: int, limit: int = 500) -> list[dict[str, Any]]:
-        return self.db.query("SELECT * FROM trades WHERE ts >= ? ORDER BY id DESC LIMIT ?", (since, limit))
+    def closed_stats_rows(self, since: int, strategy: str | None = None) -> list[dict[str, Any]]:
+        """Every closed position of the account (only the columns trade_stats needs). Metrics must
+        never depend on how many rows a page happens to show."""
+        # root_id: the position a partial-sell part was split from (itself for ordinary rows)
+        sql = ("SELECT positions.id, strategy, realized_pnl, return_pct, r_multiple, entry_fee, exit_fee, exit_time, "
+               "COALESCE(s.parent_id, positions.id) AS root_id FROM positions "
+               "LEFT JOIN position_splits s ON s.child_id = positions.id "
+               "WHERE status='closed' AND entry_time >= ?")
+        p: list[Any] = [since]
+        if strategy:
+            sql += " AND strategy=?"
+            p.append(strategy)
+        return self.db.query(sql + " ORDER BY exit_time DESC, positions.id DESC", p)
+
+    def closed_fingerprint(self, since: int) -> tuple:
+        """Cheap summary that changes whenever the set of closed positions (or a result) changes."""
+        r = self.db.query("SELECT COUNT(*) AS n, MAX(id) AS mx, MAX(exit_time) AS mt, TOTAL(realized_pnl) AS pnl "
+                          "FROM positions WHERE status='closed' AND entry_time >= ?", [since])[0]
+        return (since, r["n"], r["mx"], r["mt"], r["pnl"])
+
+    def list_trades(self, since: int, limit: int = 500, before_id: int | None = None,
+                    symbol: str | None = None) -> list[dict[str, Any]]:
+        sql, p = "SELECT * FROM trades WHERE ts >= ?", [since]
+        if before_id:
+            sql += " AND id < ?"
+            p.append(before_id)
+        if symbol:
+            sql += " AND symbol = ?"
+            p.append(symbol)
+        sql += " ORDER BY id DESC LIMIT ?"
+        p.append(limit)
+        return self.db.query(sql, p)
 
     def archive_open_positions(self, since: int) -> None:
         self.db.execute("UPDATE positions SET status='archived' WHERE status='open' AND entry_time < ?", (since,))
+
+    # ---------------------------------------------------------- manual paper orders (schema v3)
+    def insert_position_split(self, child_id: int, parent_id: int, ts: int, qty: float,
+                              client_order_id: str | None = None) -> None:
+        self.db.execute("INSERT INTO position_splits (child_id, parent_id, created_at, qty, client_order_id) "
+                        "VALUES (?,?,?,?,?)", (child_id, parent_id, ts, qty, client_order_id))
+
+    def split_for_order(self, client_order_id: str) -> dict[str, Any] | None:
+        return self.db.query_one("SELECT * FROM position_splits WHERE client_order_id=?", (client_order_id,))
+
+    def splits_of(self, parent_id: int) -> list[dict[str, Any]]:
+        return self.db.query("SELECT * FROM position_splits WHERE parent_id=? ORDER BY child_id", (parent_id,))
+
+    def get_paper_order(self, client_order_id: str) -> dict[str, Any] | None:
+        r = self.db.query_one("SELECT * FROM paper_orders WHERE client_order_id=?", (client_order_id,))
+        if r:
+            r["request"] = loads(r["request"])
+        return r
+
+    def insert_paper_order(self, o: dict[str, Any]) -> int:
+        cur = self.db.execute(
+            "INSERT INTO paper_orders (client_order_id, created_at, symbol, side, notional, position_id, ref_price, "
+            "price_source, price_ts, status, reason, request) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (o["client_order_id"], o["created_at"], o["symbol"], o["side"], o.get("notional"), o.get("position_id"),
+             o.get("ref_price"), o.get("price_source"), o.get("price_ts"), o["status"], o["reason"],
+             dumps(o["request"])))
+        return int(cur.lastrowid)
+
+    def list_paper_orders(self, limit: int = 200, before_id: int | None = None) -> list[dict[str, Any]]:
+        sql, p = "SELECT * FROM paper_orders", []
+        if before_id:
+            sql += " WHERE id < ?"
+            p.append(before_id)
+        sql += " ORDER BY id DESC LIMIT ?"
+        p.append(limit)
+        rows = self.db.query(sql, p)
+        for r in rows:
+            r["request"] = loads(r["request"])
+        return rows
 
     # ---------------------------------------------------------- snapshots
     def insert_snapshot(self, ts: int, b: PaperBroker) -> dict[str, Any]:
@@ -197,6 +273,34 @@ class Repository:
                               (e.ts, e.level, e.kind, e.message, e.action, dumps(e.details)))
         e.id = int(cur.lastrowid)
         return e.id
+
+    def load_risk_state(self) -> dict[str, Any] | None:
+        r = self.db.query_one("SELECT * FROM risk_state WHERE id=1")
+        if not r:
+            return None
+        manual = {"reason": r["manual_reason"], "at": r["manual_paused_at"]} if r["manual_paused"] else None
+        auto_extra = loads(r["acknowledgements"]) or {}
+        auto = ({"kind": r["auto_kind"], "reason": r["auto_reason"], "at": r["auto_paused_at"],
+                 "value": auto_extra.pop("__auto_value", None)} if r["auto_paused"] else None)
+        auto_extra.pop("__auto_value", None)
+        return {"manual_pause": manual, "auto_pause": auto, "acks": auto_extra,
+                "disabled_strategies": loads(r["disabled_strategies"]) or {}, "updated_at": r["updated_at"]}
+
+    def save_risk_state(self, st: dict[str, Any], ts: int) -> None:
+        m, a = st.get("manual_pause"), st.get("auto_pause")
+        acks = dict(st.get("acks") or {})
+        if a and a.get("value") is not None:
+            acks["__auto_value"] = a["value"]     # trigger value of the automatic pause (for its acknowledgement)
+        self.db.execute(
+            "INSERT INTO risk_state (id, manual_paused, manual_reason, manual_paused_at, auto_paused, auto_kind, "
+            "auto_reason, auto_paused_at, acknowledgements, disabled_strategies, updated_at) "
+            "VALUES (1,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET manual_paused=excluded.manual_paused, "
+            "manual_reason=excluded.manual_reason, manual_paused_at=excluded.manual_paused_at, "
+            "auto_paused=excluded.auto_paused, auto_kind=excluded.auto_kind, auto_reason=excluded.auto_reason, "
+            "auto_paused_at=excluded.auto_paused_at, acknowledgements=excluded.acknowledgements, "
+            "disabled_strategies=excluded.disabled_strategies, updated_at=excluded.updated_at",
+            (1 if m else 0, m and m["reason"], m and m["at"], 1 if a else 0, a and a["kind"], a and a["reason"],
+             a and a["at"], dumps(acks), dumps(st.get("disabled_strategies") or {}), ts))
 
     def risk_events(self, limit: int = 200) -> list[dict[str, Any]]:
         rows = self.db.query("SELECT * FROM risk_events ORDER BY id DESC LIMIT ?", (limit,))

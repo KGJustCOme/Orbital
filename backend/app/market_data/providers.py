@@ -187,7 +187,7 @@ class BinanceProvider(MarketDataProvider):
         for base in self.WS_BASES:
             url = f"{base}/stream?streams={'/'.join(streams)}"
             try:
-                async with websockets.connect(url, open_timeout=10, ping_interval=20,
+                async with websockets.connect(url, open_timeout=10, close_timeout=2, ping_interval=20,
                                               ping_timeout=20, max_queue=1024) as ws:
                     async for raw in ws:
                         msg = json.loads(raw)
